@@ -829,6 +829,127 @@ button:focus-visible, input:focus-visible {
   justify-content: flex-end;
 }
 
+.user-message-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  max-width: 78%;
+}
+
+.user-message-wrap .user-bubble {
+  max-width: 100%;
+}
+
+/* ChatGPT/Claude-style Document Attachment Card */
+.document-chip {
+  margin-bottom: 8px;
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  background: rgba(18, 27, 48, 0.92);
+  padding: 8px 12px;
+  text-align: left;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  transition: border-color 0.18s, background-color 0.18s;
+}
+
+.document-chip:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(22, 33, 58, 0.95);
+}
+
+.document-chip-icon {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  border: 1px solid;
+}
+
+.document-chip-icon.doc-icon-pdf {
+  border-color: rgba(251, 113, 133, 0.35);
+  background: rgba(244, 63, 94, 0.15);
+  color: #fda4af;
+}
+
+.document-chip-icon.doc-icon-generic {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(14, 165, 233, 0.15);
+  color: #7dd3fc;
+}
+
+.document-chip-icon .doc-svg {
+  width: 16px;
+  height: 16px;
+}
+
+.document-chip-info {
+  min-width: 0;
+}
+
+.document-chip-name {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #f1f5f9;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.document-chip-type {
+  margin: 2px 0 0;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  color: #94a3b8;
+}
+
+/* Active Document Pill in Topbar */
+.topbar-doc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  background: rgba(14, 165, 233, 0.1);
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #bae6fd;
+}
+
+.topbar-doc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.6);
+  flex-shrink: 0;
+}
+
+.topbar-doc-name {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .topbar-doc-pill {
+    display: none !important;
+  }
+}
+
 .user-bubble {
   max-width: 72%;
   background: #1a2338;

@@ -168,6 +168,7 @@ function App() {
         id: m.id,
         role: m.role?.toLowerCase() === 'user' ? 'user' : 'assistant',
         content: m.content,
+        documentName: m.document_name || null,
       })))
     } catch (e) {
       setError(e.message)
@@ -291,7 +292,12 @@ function App() {
 
     setDraft('')
     setError('')
-    const userMessage = { id: crypto.randomUUID(), role: 'user', content }
+    const userMessage = {
+      id: crypto.randomUUID(),
+      role: 'user',
+      content,
+      documentName: activeDoc?.document_name || null,
+    }
     setMessages((current) => [...current, userMessage])
     setBusy(true)
 
@@ -417,6 +423,16 @@ function App() {
 
   const inChat = messages.length > 0
   const isGuest = !token
+  const activeDocName =
+    guestDoc?.document_name ||
+    activeSession?.document_name ||
+    (() => {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const name = getAttachedDocName(messages[i])
+        if (name) return name
+      }
+      return null
+    })()
 
   return (
     <div className={`cobalt-shell ${inChat ? 'chat-dark mode-chat' : ''}`}>
@@ -528,6 +544,12 @@ function App() {
             </button>
           )}
           <div className="topbar-right">
+            {activeDocName && (
+              <span className="topbar-doc-pill hidden sm:inline-flex items-center gap-1.5 rounded-full border border-sky-400/25 bg-sky-500/10 px-2.5 py-1 text-xs text-sky-200">
+                <span className="topbar-doc-dot h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                <span className="topbar-doc-name max-w-[160px] truncate">{activeDocName}</span>
+              </span>
+            )}
             {isGuest ? (
               <>
                 {inChat && (
@@ -927,13 +949,68 @@ function GitHubIcon() {
   )
 }
 
+// Helper: extract attached filename from message object or fallback prompt pattern
+export function getAttachedDocName(msg) {
+  if (msg?.documentName || msg?.document_name) {
+    return msg.documentName || msg.document_name
+  }
+  const match = msg?.content?.match(/uploaded document "([^"]+)"/i)
+  return match ? match[1] : null
+}
+
+// ChatGPT/Claude-style attachment card
+export function DocumentChip({ filename }) {
+  if (!filename) return null
+
+  const isPdf = filename.toLowerCase().endsWith('.pdf')
+  const ext = filename.split('.').pop()?.toUpperCase() || 'DOC'
+
+  return (
+    <div className="document-chip mb-2 inline-flex max-w-full items-center gap-2.5 rounded-xl border border-sky-400/25 bg-[#121b30]/90 px-3 py-2 text-left shadow-sm backdrop-blur-sm">
+      <div
+        className={`document-chip-icon ${
+          isPdf ? 'doc-icon-pdf' : 'doc-icon-generic'
+        } flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border`}
+      >
+        <svg
+          className="doc-svg h-4 w-4"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+          <polyline points="14 2 14 8 20 8" />
+          <line x1="16" y1="13" x2="8" y2="13" />
+          <line x1="16" y1="17" x2="8" y2="17" />
+        </svg>
+      </div>
+
+      <div className="document-chip-info min-w-0">
+        <p className="document-chip-name truncate text-xs font-medium text-slate-100 max-w-[220px]">
+          {filename}
+        </p>
+        <p className="document-chip-type text-[10px] font-medium tracking-wide text-slate-400">
+          {ext} · OCR Extracted
+        </p>
+      </div>
+    </div>
+  )
+}
+
 function Message({ message }) {
   const isUser = message.role === 'user'
   if (isUser) {
+    const attachedDocName = getAttachedDocName(message)
     return (
       <article className="message-row user-row">
-        <div className="message-bubble user-bubble">
-          {message.content}
+        <div className="user-message-wrap flex flex-col items-end">
+          {attachedDocName && <DocumentChip filename={attachedDocName} />}
+          <div className="message-bubble user-bubble">
+            {message.content}
+          </div>
         </div>
       </article>
     )
