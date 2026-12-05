@@ -11,7 +11,13 @@
 [![React + Vite](https://img.shields.io/badge/React_+_Vite-646CFF?style=flat-square&logo=vite&logoColor=white)](#tech-stack)
 [![Azure Container Apps](https://img.shields.io/badge/Azure_Container_Apps-0078D4?style=flat-square&logo=microsoftazure&logoColor=white)](#architecture)
 
-[**Live Demo**](https://jurix-ai.vercel.app) · [**Architecture**](#architecture) · [**Knowledge Base**](#-legal-knowledge-base) · [**Local Setup**](#-local-development) · [**Deploy**](#-production-deployment)
+[**Live Demo**](https://jurix-ai.vercel.app) · [**Walkthrough**](#product-walkthrough) · [**Architecture**](#architecture) · [**Knowledge Base**](#-legal-knowledge-base) · [**Local Setup**](#-local-development) · [**Deploy**](#-production-deployment)
+
+<br />
+
+<img src="docs/jurixai-1.webp" alt="JurixAI dark-mode landing and query workspace featuring statute coverage badges, voice and document upload inputs, quick-start prompts, and Private Session toggle" width="100%" />
+
+<p><em><strong>Landing &amp; Query Workspace</strong> — Main dark-mode interface featuring statute coverage badges (BNS, BNSS, IPC), voice and document upload inputs, quick-start legal prompts, and one-click Private Session mode.</em></p>
 
 </div>
 
@@ -29,6 +35,22 @@ JurixAI is a production-deployed legal intelligence assistant for the **Indian L
 - **Empathetic "Legal Saathi" persona** — Detects distress, de-escalates panic, structures advice as *Fastest Exit → Statutory Grounding → Smart Alternatives*.
 - **Input-token optimization** — Smart small-talk RAG bypass, tight context budgets, bounded history windows, and output token caps keep Gemini API costs predictable.
 - **Production abuse guardrails** — Global daily kill-switch, per-IP guest rate limits, message length caps, and chunked upload safety with magic byte verification.
+
+---
+
+## Product Walkthrough
+
+### Statute-Grounded Legal RAG
+
+<img src="docs/jurixai-2.webp" alt="JurixAI bilingual English and Hinglish legal Q&A answering a police FIR jurisdiction refusal with Zero FIR rights under BNSS vs CrPC, emergency helplines, and actionable next steps" width="100%" />
+
+*Demonstrates bilingual (English/Hinglish) statutory Q&A—answering a police FIR jurisdiction refusal query with **Zero FIR** rights under **BNSS** (vs. CrPC), emergency helplines (`1930`, `112`), and actionable next steps.*
+
+### OCR Notice & PDF Review
+
+<img src="docs/jurixai-3.webp" alt="JurixAI PDF and OCR notice review with Security Deposit Refund.pdf attachment card, active-document topbar indicator, extracted parties, Rs 66,400 disputed amount, 15-day deadline, and Indian Contract Act and BNS/IPC grounding" width="100%" />
+
+*Showcases end-to-end PDF/OCR document ingestion with an attached document card (`Security Deposit Refund.pdf`) and active-document indicator—extracting key parties, the **₹66,400** disputed amount, a **15-day** deadline, and applicable statutes (**Indian Contract Act Sec. 73** & **BNS Sec. 316 / IPC 406**).*
 
 ---
 
@@ -159,6 +181,11 @@ JurixAI_core/
 │
 ├── migrations/
 │   └── 001_jurix.sql           # Idempotent Supabase PostgreSQL schema & RLS
+│
+├── docs/
+│   ├── jurixai-1.webp          # Landing & Query Workspace screenshot
+│   ├── jurixai-2.webp          # Statute-Grounded Legal RAG screenshot
+│   └── jurixai-3.webp          # OCR Notice & PDF Review screenshot
 │
 ├── docker-compose.yml          # Local backend orchestration
 ├── .dockerignore               # Root build context exclusions
