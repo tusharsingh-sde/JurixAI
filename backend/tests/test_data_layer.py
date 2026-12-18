@@ -150,7 +150,7 @@ class TestDataLayer(unittest.TestCase):
              patch("backend.get_history_for_prompt", return_value="History"):
 
             app.state.db = MagicMock()
-            app.state.db.similarity_search.return_value = []
+            app.state.db.similarity_search_with_score.return_value = []
 
             # Turn 1: with document_text and document_name
             self.client.post("/chat", json={

@@ -14,6 +14,7 @@ class TestAuthAndAbuse(unittest.TestCase):
         limiter.reset()
         backend._user_rate_buckets.clear()
         backend.reset_global_daily_counter()
+        backend.reset_dead_models()
         self.client = TestClient(app)
 
     def test_signup_short_password_returns_422(self):
@@ -135,7 +136,7 @@ class TestAuthAndAbuse(unittest.TestCase):
         with patch("backend.supabase.table") as mock_table, \
              patch("backend.invoke_gemini", return_value="Here is legal guidance."):
             app.state.db = MagicMock()
-            app.state.db.similarity_search.return_value = []
+            app.state.db.similarity_search_with_score.return_value = []
 
             resp = self.client.post("/chat", json={
                 "message": "What is the penalty for simple theft under BNS?"
@@ -157,7 +158,7 @@ class TestAuthAndAbuse(unittest.TestCase):
         with patch("backend.supabase.table") as mock_table, \
              patch("backend.invoke_gemini", side_effect=fake_invoke):
             app.state.db = MagicMock()
-            app.state.db.similarity_search.return_value = []
+            app.state.db.similarity_search_with_score.return_value = []
 
             resp = self.client.post("/chat", json={
                 "message": "Can they arrest me <script>alert(1)</script>?",
@@ -227,7 +228,7 @@ class TestAuthAndAbuse(unittest.TestCase):
         # /chat guest cap: 5 allowed (GUEST_CHAT_PER_10MIN), 6th rejected with 429
         with patch("backend.invoke_gemini", return_value="Reply"):
             app.state.db = MagicMock()
-            app.state.db.similarity_search.return_value = []
+            app.state.db.similarity_search_with_score.return_value = []
             for i in range(5):
                 resp = self.client.post(
                     "/chat",
@@ -247,7 +248,7 @@ class TestAuthAndAbuse(unittest.TestCase):
         with patch("backend.MAX_GLOBAL_DAILY_REQUESTS", 2), \
              patch("backend.invoke_gemini", return_value="AI Reply") as mock_gemini:
             app.state.db = MagicMock()
-            app.state.db.similarity_search.return_value = []
+            app.state.db.similarity_search_with_score.return_value = []
 
             # 1st request succeeds
             r1 = self.client.post("/chat", json={"message": "Question 1"})
@@ -278,7 +279,7 @@ class TestAuthAndAbuse(unittest.TestCase):
         with patch("backend.MAX_GLOBAL_DAILY_REQUESTS", 250), \
              patch("backend.invoke_gemini", return_value="AI Reply"):
             app.state.db = MagicMock()
-            app.state.db.similarity_search.return_value = []
+            app.state.db.similarity_search_with_score.return_value = []
 
             resp = self.client.post("/chat", json={"message": "Question on new day"})
             self.assertEqual(resp.status_code, 200)
@@ -288,7 +289,7 @@ class TestAuthAndAbuse(unittest.TestCase):
         """Guest messages > 1500 chars are rejected with 400, while authenticated users can send up to 4000."""
         with patch("backend.invoke_gemini", return_value="AI Reply"):
             app.state.db = MagicMock()
-            app.state.db.similarity_search.return_value = []
+            app.state.db.similarity_search_with_score.return_value = []
 
             # Guest sending exactly 1500 characters succeeds
             resp_ok = self.client.post("/chat", json={"message": "A" * 1500})
@@ -379,15 +380,20 @@ class TestAuthAndAbuse(unittest.TestCase):
         captured_prompts = []
         with patch("backend.invoke_gemini", side_effect=lambda p: (captured_prompts.append(p), "Here is legal guidance")[1]):
             mock_db = MagicMock()
-            doc_mock = MagicMock(page_content="Section 436 CrPC deals with bailable offences.")
-            mock_db.similarity_search.return_value = [doc_mock]
+            doc_mock = MagicMock(
+                page_content="Section 436 CrPC deals with bailable offences.",
+                metadata={"source": "CRPC.pdf"},
+            )
+            mock_db.similarity_search_with_score.return_value = [(doc_mock, 0.45)]
             app.state.db = mock_db
 
             resp = self.client.post("/chat", json={"message": "Can I get bail for bailable offence?"})
             self.assertEqual(resp.status_code, 200)
 
-            # Verification: Chroma DB WAS queried with k=RAG_TOP_K (default: 3)
-            mock_db.similarity_search.assert_called_once_with("Can I get bail for bailable offence?", k=backend.RAG_TOP_K)
+            # Verification: Chroma DB WAS queried with score using candidate pool k=RAG_CANDIDATE_K (default: 20)
+            mock_db.similarity_search_with_score.assert_called_once()
+            _, call_kwargs = mock_db.similarity_search_with_score.call_args
+            self.assertEqual(call_kwargs["k"], backend.RAG_CANDIDATE_K)
             self.assertEqual(len(captured_prompts), 1)
             self.assertIn("LEGAL KNOWLEDGE BASE:", captured_prompts[0])
             self.assertIn("Section 436 CrPC deals with bailable offences.", captured_prompts[0])
@@ -397,7 +403,7 @@ class TestAuthAndAbuse(unittest.TestCase):
         captured_prompts = []
         with patch("backend.invoke_gemini", side_effect=lambda p: (captured_prompts.append(p), "Document review response")[1]):
             mock_db = MagicMock()
-            mock_db.similarity_search.return_value = []
+            mock_db.similarity_search_with_score.return_value = []
             app.state.db = mock_db
 
             resp = self.client.post("/chat", json={
@@ -407,8 +413,8 @@ class TestAuthAndAbuse(unittest.TestCase):
             })
             self.assertEqual(resp.status_code, 200)
 
-            # Verification: Chroma similarity_search WAS called
-            mock_db.similarity_search.assert_called_once()
+            # Verification: Chroma similarity_search_with_score WAS called
+            mock_db.similarity_search_with_score.assert_called_once()
             self.assertEqual(len(captured_prompts), 1)
             self.assertIn("<uploaded_document>", captured_prompts[0])
             self.assertIn("Rental_Agreement.pdf", captured_prompts[0])
@@ -418,7 +424,7 @@ class TestAuthAndAbuse(unittest.TestCase):
         captured_prompts = []
         with patch("backend.invoke_gemini", side_effect=lambda p: (captured_prompts.append(p), "AI reply")[1]):
             mock_db = MagicMock()
-            mock_db.similarity_search.return_value = []
+            mock_db.similarity_search_with_score.return_value = []
             app.state.db = mock_db
 
             # Create 7 guest history items each 1000 chars long
@@ -458,11 +464,11 @@ class TestAuthAndAbuse(unittest.TestCase):
         captured_prompts = []
         with patch("backend.invoke_gemini", side_effect=lambda p: (captured_prompts.append(p), "AI reply")[1]):
             mock_db = MagicMock()
-            # Return 3 massive docs totaling 9000 chars
-            mock_db.similarity_search.return_value = [
-                MagicMock(page_content="C" * 3000),
-                MagicMock(page_content="C" * 3000),
-                MagicMock(page_content="C" * 3000),
+            # Return 3 massive docs totaling 9000 chars within threshold
+            mock_db.similarity_search_with_score.return_value = [
+                (MagicMock(page_content="C" * 3000, metadata={"source": "BNS2023.pdf"}), 0.4),
+                (MagicMock(page_content="C" * 3000, metadata={"source": "IPC.pdf"}), 0.5),
+                (MagicMock(page_content="C" * 3000, metadata={"source": "BSA2023.pdf"}), 0.6),
             ]
             app.state.db = mock_db
 
@@ -476,6 +482,333 @@ class TestAuthAndAbuse(unittest.TestCase):
             self.assertEqual(len(context_inside), backend.MAX_RAG_CONTEXT_CHARS)
             self.assertNotIn("C" * 3600, prompt)
             self.assertIn("C" * 3000, prompt)
+
+    def test_find_ungrounded_citations_catches_fake_and_passes_valid(self):
+        """Deterministic citation verifier flags unverified sections across scripts and allows grounded ones."""
+        allowed = (
+            "Section 138 of the Negotiable Instruments Act applies to cheque dishonour within 15 days. "
+            "318. Cheating under BNS 2023. Article 22 safeguards against arbitrary arrest. "
+            "173. Information in cognizable cases (BNSS)."
+        )
+
+        # Fake citations absent from allowed context must be caught
+        fake_reply = (
+            "Under Section 80 CPC, Sec. 420, Article 370, धारा 318, and సెక్షన్ 999, "
+            "or even Section 13 (prefix trap on 138) and IPC 500."
+        )
+        ungrounded = backend.find_ungrounded_citations(fake_reply, allowed)
+        self.assertIn("Section 80", ungrounded)
+        self.assertIn("Sec. 420", ungrounded)
+        self.assertIn("Article 370", ungrounded)
+        self.assertIn("Section 13", ungrounded)
+        self.assertIn("IPC 500", ungrounded)
+        self.assertIn("సెక్షన్ 999", ungrounded)
+        # Base 318 IS in allowed ("318. Cheating") so धारा 318 passes
+        self.assertNotIn("धारा 318", ungrounded)
+
+        # Valid reply with grounded citations, enactment years, helplines, money, and numbered lists passes cleanly
+        valid_reply = (
+            "1. Under Section 138 of NI Act 1881 and Sec. 318(4) of BNS 2023, plus Article 22 and धारा 173 "
+            "or సెక్షన్ 173, you are protected.\n"
+            "2. For online fraud dial 1930, emergency 112, or NALSA 15100 regarding ₹66,400."
+        )
+        self.assertEqual(backend.find_ungrounded_citations(valid_reply, allowed), [])
+
+    def test_abstention_gate_triggers_when_zero_passing_chunks_and_no_doc(self):
+        """When DB returns only weak chunks above RAG_MAX_DISTANCE and no doc is attached, abstention prompt runs."""
+        captured_prompts = []
+        with patch("backend.invoke_gemini", side_effect=lambda p: (captured_prompts.append(p), "Honest abstention reply")[1]):
+            mock_db = MagicMock()
+            weak_doc = MagicMock(page_content="Unrelated GST note", metadata={"source": "payment of wages.pdf"})
+            mock_db.similarity_search_with_score.return_value = [(weak_doc, 1.35)]
+            app.state.db = mock_db
+
+            resp = self.client.post("/chat", json={"message": "What is GST CGST turnover threshold?"})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.json()["reply"], "Honest abstention reply")
+            self.assertEqual(len(captured_prompts), 1)
+            prompt = captured_prompts[0]
+            self.assertIn("STRICT ABSTENTION RULES", prompt)
+            self.assertIn("indiacode.nic.in", prompt)
+            self.assertIn("15100", prompt)
+            self.assertNotIn("LEGAL KNOWLEDGE BASE:", prompt)
+
+    def test_uploaded_document_bypasses_abstention_gate(self):
+        """Attached uploaded document bypasses DB abstention even when 0 DB chunks pass threshold."""
+        captured_prompts = []
+        with patch("backend.invoke_gemini", side_effect=lambda p: (captured_prompts.append(p), "Document analysis")[1]):
+            mock_db = MagicMock()
+            weak_doc = MagicMock(page_content="Weak unrelated match", metadata={"source": "IPC.pdf"})
+            mock_db.similarity_search_with_score.return_value = [(weak_doc, 1.50)]
+            app.state.db = mock_db
+
+            resp = self.client.post("/chat", json={
+                "message": "Summarize deadlines in this uploaded notice",
+                "document_text": "Legal notice demanding Rs 66,400 within 15 days under Contract Act Section 73.",
+                "document_name": "Notice.pdf",
+            })
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(len(captured_prompts), 1)
+            prompt = captured_prompts[0]
+            self.assertNotIn("STRICT ABSTENTION RULES", prompt)
+            self.assertIn("<uploaded_document>", prompt)
+            self.assertIn("LEGAL KNOWLEDGE BASE:", prompt)
+
+    def test_conditional_english_rag_rewrite(self):
+        """Non-English/Hinglish legal queries rewrite to English for Chroma; Pure English skips rewrite; errors fail safe."""
+        # Pure English skips rewrite
+        self.assertFalse(backend._needs_english_rag_rewrite("What is the punishment for theft under BNS?"))
+        self.assertFalse(backend._needs_english_rag_rewrite("Police refusing to register Zero FIR for ₹85,000 laptop"))
+
+        # Hinglish and Indic scripts trigger rewrite
+        self.assertTrue(backend._needs_english_rag_rewrite("Mera landlord deposit wapas nahi kar raha, kya karu?"))
+        self.assertTrue(backend._needs_english_rag_rewrite("पुलिस मेरी एफआईआर दर्ज नहीं कर रही है"))
+        self.assertTrue(backend._needs_english_rag_rewrite("నా ల్యాప్‌టాప్ దొంగిలించబడింది"))
+
+        mock_db = MagicMock()
+        doc_mock = MagicMock(page_content="173. Information in cognizable cases.", metadata={"source": "BNSS.pdf"})
+        mock_db.similarity_search_with_score.return_value = [(doc_mock, 0.72)]
+        app.state.db = mock_db
+
+        # Call 1 = rewrite query, Call 2 = main legal reply
+        with patch("backend.invoke_gemini", side_effect=[
+            "police refusing FIR cognizable offence BNSS Section 173",
+            "Under Section 173, police must register cognizable information.",
+        ]):
+            resp = self.client.post("/chat", json={"message": "Police meri FIR nahi likh rahi hai, kya karu?"})
+            self.assertEqual(resp.status_code, 200)
+            mock_db.similarity_search_with_score.assert_called_once()
+            called_args, called_kwargs = mock_db.similarity_search_with_score.call_args
+            self.assertIn("police refusing FIR cognizable offence BNSS Section 173", called_args[0])
+            self.assertEqual(called_kwargs["k"], backend.RAG_CANDIDATE_K)
+
+        # Fail-safe fallback to raw message if rewrite errors
+        with patch("backend.invoke_gemini", side_effect=RuntimeError("temporary rewrite failure")):
+            rag_q, rewritten = backend.rewrite_query_for_rag("Mera paisa wapas nahi mil raha")
+            self.assertFalse(rewritten)
+            self.assertEqual(rag_q, "Mera paisa wapas nahi mil raha")
+
+    def test_citation_verifier_retries_once_and_falls_back_cleanly(self):
+        """Ungrounded citation triggers at most 1 retry; if still ungrounded without doc, falls back to abstention."""
+        mock_db = MagicMock()
+        doc_mock = MagicMock(page_content="Model Tenancy Act security deposit limit.", metadata={"source": "Model-Tenancy-Act_2021.pdf"})
+        mock_db.similarity_search_with_score.return_value = [(doc_mock, 0.80)]
+        app.state.db = mock_db
+
+        # Case 1: Retry removes hallucinated Section 80 -> returns clean retry text
+        with patch("backend.invoke_gemini", side_effect=[
+            "You can sue under Section 80 immediately.",
+            "Under the Model Tenancy Act in the verified context, request your deposit refund in writing.",
+        ]) as mock_llm:
+            r1 = self.client.post("/chat", json={"message": "My landlord withheld my security deposit"})
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(mock_llm.call_count, 2)
+            self.assertNotIn("Section 80", r1.json()["reply"])
+
+        # Case 2: Retry STILL cites hallucinated Section 99 -> caps at 1 retry (total 2 calls) and falls back cleanly
+        with patch("backend.invoke_gemini", side_effect=[
+            "Section 99 gives double refund.",
+            "Section 99 still applies here.",
+        ]) as mock_llm2:
+            r2 = self.client.post("/chat", json={"message": "My landlord withheld my security deposit"})
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(mock_llm2.call_count, 2)
+            self.assertNotIn("Section 99", r2.json()["reply"])
+            self.assertIn("indiacode.nic.in", r2.json()["reply"])
+            self.assertIn("15100", r2.json()["reply"])
+
+    def test_detect_required_script(self):
+        """Deterministic Unicode script lock detects Gujarati, Marathi, Hindi, Telugu, Pure English, and Hinglish."""
+        self.assertIn("Gujarati", backend.detect_required_script("મારા મકાનમાલિકે ડિપોઝિટ પાછી નથી આપી"))
+        self.assertIn("Marathi", backend.detect_required_script("माझ्या घरमालकाने माझे पैसे परत केले नाहीत, काय करू शकतो?"))
+        self.assertIn("Hindi", backend.detect_required_script("मेरे मकान मालिक ने सुरक्षा जमा वापस नहीं की है"))
+        self.assertIn("Telugu", backend.detect_required_script("నా ల్యాప్‌టాప్ దొంగిలించబడింది, పోలీసులకు ఫిర్యాదు ఎలా చేయాలి?"))
+        self.assertIn("Tamil", backend.detect_required_script("என் வீட்டு உரிமையாளர் பணத்தை திருப்பித் தரவில்லை"))
+        self.assertIn("Punjabi", backend.detect_required_script("ਮੇਰੇ ਮਕਾਨ ਮਾਲਕ ਨੇ ਪੈਸੇ ਵਾਪਸ ਨਹੀਂ ਕੀਤੇ"))
+        self.assertIn("Hinglish", backend.detect_required_script("Mera landlord deposit wapas nahi kar raha, kya karu?"))
+        self.assertIn("Pure English", backend.detect_required_script("My landlord refused to refund my security deposit."))
+
+    def test_xml_tag_leak_sanitizer(self):
+        """Post-processing removes accidental internal XML tags in raw and escaped forms."""
+        leaked = "This is not in <legal_context> or `<uploaded_document>` or &lt;user_message&gt; details</legal_context>."
+        cleaned = backend.strip_internal_xml_tags(leaked)
+        self.assertNotIn("<legal_context>", cleaned)
+        self.assertNotIn("</legal_context>", cleaned)
+        self.assertNotIn("<uploaded_document>", cleaned)
+        self.assertNotIn("&lt;user_message&gt;", cleaned)
+        self.assertIn("details.", cleaned)
+
+        # End-to-end /chat strips leaked tags from model output automatically
+        mock_db = MagicMock()
+        doc_mock = MagicMock(page_content="Section 63 BSA electronic record.", metadata={"source": "BSA2023.pdf"})
+        mock_db.similarity_search_with_score.return_value = [(doc_mock, 0.7)]
+        app.state.db = mock_db
+        with patch("backend.invoke_gemini", return_value="Based on <legal_context>Section 63</legal_context>, screenshots are valid."):
+            r = self.client.post("/chat", json={"message": "Are WhatsApp screenshots valid evidence?"})
+            self.assertEqual(r.status_code, 200)
+            self.assertNotIn("<legal_context>", r.json()["reply"])
+            self.assertNotIn("</legal_context>", r.json()["reply"])
+
+    def test_rewrite_routes_to_secondary_flash_lite_first(self):
+        """Query rewrite prioritizes secondary flash-lite model to preserve primary model RPM."""
+        with patch.object(
+            backend,
+            "GEMINI_MODELS",
+            ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"],
+        ):
+            ordered = backend._get_rewrite_models()
+            self.assertEqual(ordered[0], "gemini-3.1-flash-lite")
+            self.assertEqual(ordered[-1], "gemini-3.5-flash-lite")
+
+    def test_retrieval_recall_top8_on_real_jurixai_db(self):
+        """Verify BSA WhatsApp, POSH ICC penalty, and MV drunk driving recall within rag_top_k=8."""
+        import shutil
+        import tempfile
+        from langchain_chroma import Chroma
+        from langchain_huggingface import HuggingFaceEmbeddings
+
+        db_dir = backend.CHROMA_DIR
+        self.assertTrue(os.path.exists(db_dir), f"Canonical Chroma DB missing at {db_dir}")
+
+        local_model = os.path.join(backend.BASE_DIR, "local_model_cache", "all-MiniLM-L6-v2")
+        emb = HuggingFaceEmbeddings(model_name=local_model if os.path.exists(local_model) else "all-MiniLM-L6-v2")
+
+        # Copy DB to a temp directory so SQLite RW opens during tests never dirty git working tree
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
+            tmp_db_path = os.path.join(tmp_dir, "Jurixai_db")
+            shutil.copytree(db_dir, tmp_db_path)
+            vs = Chroma(persist_directory=tmp_db_path, embedding_function=emb)
+
+            # 1. BSA Section 63 + Schedule certificate (HASH value / PART A) for WhatsApp/electronic record
+            ctx_bsa, hits_bsa, _, src_bsa, _ = backend.retrieve_relevant_context(
+                vs,
+                "Are WhatsApp chat screenshots and call recordings admissible in an Indian court under the Bharatiya Sakshya Adhiniyam (BSA), 2023? What certificate is required?",
+            )
+            self.assertGreater(hits_bsa, 0)
+            self.assertLessEqual(hits_bsa, backend.RAG_TOP_K)
+            self.assertIn("[Source: BSA2023.pdf]", ctx_bsa)
+            self.assertIn("BSA2023.pdf", src_bsa)
+            self.assertIn("63", ctx_bsa)
+            self.assertTrue("HASH" in ctx_bsa or "PART A" in ctx_bsa, "Expected BSA certificate Schedule chunk in top-8")
+
+            # 2. POSH ICC penalty (three months + fifty thousand rupees from POSH_act.pdf)
+            ctx_posh, hits_posh, _, src_posh, _ = backend.retrieve_relevant_context(
+                vs,
+                "POSH Act: Limitation period for filing complaints and penalties for non-constitution of Internal Complaints Committee (ICC) in establishments with 25 employees.",
+            )
+            self.assertGreater(hits_posh, 0)
+            self.assertLessEqual(hits_posh, backend.RAG_TOP_K)
+            self.assertIn("[Source: POSH_act.pdf]", ctx_posh)
+            self.assertIn("POSH_act.pdf", src_posh)
+            self.assertIn("three months", ctx_posh.lower())
+            self.assertIn("fifty thousand rupees", ctx_posh.lower())
+
+            # 3. Motor Vehicles drunk driving (Section 185 / 206)
+            ctx_mv, hits_mv, _, src_mv, _ = backend.retrieve_relevant_context(
+                vs, "What is the punishment for drunk driving in India?"
+            )
+            self.assertGreater(hits_mv, 0)
+            self.assertLessEqual(hits_mv, backend.RAG_TOP_K)
+            self.assertIn("[Source: Motor Vehicles (Amendment) Act, 2019.pdf]", ctx_mv)
+            self.assertIn("Motor Vehicles (Amendment) Act, 2019.pdf", src_mv)
+            self.assertIn("185", ctx_mv)
+
+            # 4. Multi-Act compound query (IPC 420 -> BNS 318 AND Zero FIR under BNSS 173)
+            ctx_multi, hits_multi, _, src_multi, _ = backend.retrieve_relevant_context(
+                vs, "What is the BNS equivalent of IPC 420 and how do I file a Zero FIR under BNSS?"
+            )
+            self.assertGreater(hits_multi, 0)
+            self.assertLessEqual(hits_multi, backend.RAG_TOP_K)
+            self.assertTrue(
+                any(s in src_multi for s in ("BNS2023.pdf", "COMPARATIVE-TABLE-OF-IPC-1860-BNS-2023-ADV-GURENDER-RANA.pdf")),
+                f"Expected BNS/IPC source in multi-Act retrieval, got {src_multi}",
+            )
+            self.assertTrue(
+                any("Suraksha" in s or "CRPC" in s for s in src_multi),
+                f"Expected BNSS/CrPC source in multi-Act retrieval, got {src_multi}",
+            )
+            self.assertIn("318", ctx_multi)
+            self.assertIn("173", ctx_multi)
+
+            # Non-legal & unindexed statutory domains drop all chunks cleanly (triggering Hard Abstention Gate)
+            for out_of_scope_query in (
+                "Chocolate cake recipe baking instructions",
+                "My builder delayed RERA project possession by 2 years; can I get full refund and interest?",
+                "Can I claim Section 54 capital gains exemption on selling my flat under the Income Tax Act?",
+                "What are patent infringement remedies under Patents Act 1970 India?",
+            ):
+                _, hits_oos, _, _, _ = backend.retrieve_relevant_context(vs, out_of_scope_query)
+                self.assertEqual(hits_oos, 0, f"Expected hard abstention (0 hits) for: {out_of_scope_query}")
+
+            vs._client._system.stop()
+            vs._client = None
+
+        # Gujarati numerals (૧૮૫ -> 185) validate against ASCII allowed_context while fake Gujarati numerals fail
+        self.assertEqual(
+            backend.find_ungrounded_citations("મોટર વ્હીકલ એક્ટની કલમ ૧૮૫ લાગુ પડે છે.", "Section 185 Motor Vehicles Act"),
+            [],
+        )
+        self.assertEqual(
+            backend.find_ungrounded_citations("મોટર વ્હીકલ એક્ટની કલમ ૯૯૯ લાગુ પડે છે.", "Section 185 Motor Vehicles Act"),
+            ["કલમ ૯૯૯"],
+        )
+        self.assertIn("indiacode.nic.in", backend._deterministic_abstention_fallback("દારૂ પીને ગાડી ચલાવવી"))
+        self.assertIn("માફ કરશો", backend._deterministic_abstention_fallback("દારૂ પીને ગાડી ચલાવવી"))
+
+    def test_source_chunk_labeling_and_toc_downranking(self):
+        """Retrieved chunks carry [Source: filename] headers and TOC/index pages rank below substantive sections."""
+        toc_doc_1 = MagicMock(
+            page_content="ARRANGEMENT OF SECTIONS CHAPTER VI 26. Penalty for non-compliance.",
+            metadata={"source": "POSH_act.pdf"},
+        )
+        toc_doc_2 = MagicMock(
+            page_content="HomePage Corresponding Section Table of BSA 61. Electronic record. 62. Special provisions. 63. Admissibility.",
+            metadata={"source": "BSA2023.pdf"},
+        )
+        toc_doc_3 = MagicMock(
+            page_content="26. Penalty........ 50",
+            metadata={"source": "POSH_act.pdf"},
+        )
+        body_doc = MagicMock(
+            page_content="Whoever contravenes provisions of section 4 shall be punishable with fine which may extend to fifty thousand rupees.",
+            metadata={"source": "POSH_act.pdf"},
+        )
+        other_act_doc = MagicMock(
+            page_content="Employer failing to comply with this Code shall be punishable with fine which may extend to ten thousand rupees.",
+            metadata={"source": "payment of wages.pdf"},
+        )
+
+        self.assertGreater(backend._toc_chunk_penalty(toc_doc_1.page_content), 0.0)
+        self.assertGreater(backend._toc_chunk_penalty(toc_doc_2.page_content), 0.0)
+        self.assertGreater(backend._toc_chunk_penalty(toc_doc_3.page_content), 0.0)
+        self.assertEqual(backend._toc_chunk_penalty(body_doc.page_content), 0.0)
+
+        mock_db = MagicMock()
+        # Even though TOC docs have slightly better raw L2 (0.60 vs 0.68), body_doc ranks FIRST
+        mock_db.similarity_search_with_score.return_value = [
+            (toc_doc_1, 0.60),
+            (toc_doc_3, 0.61),
+            (other_act_doc, 0.65),
+            (body_doc, 0.68),
+        ]
+        ctx, hits, _, srcs, _ = backend.retrieve_relevant_context(
+            mock_db, "What is the penalty under POSH if ICC is not formed?", k=4
+        )
+        self.assertEqual(hits, 4)
+        self.assertTrue(ctx.startswith("[Source: POSH_act.pdf]\nWhoever contravenes"))
+        self.assertIn("[Source: payment of wages.pdf]\nEmployer failing", ctx)
+        self.assertEqual(srcs[0], "POSH_act.pdf")
+        self.assertLess(ctx.index("Whoever contravenes"), ctx.index("ARRANGEMENT OF SECTIONS"))
+
+        # Verify closed-book /chat prompt preserves [Source: ...] header and cross-Act attribution rules
+        captured_prompts = []
+        app.state.db = mock_db
+        with patch("backend.invoke_gemini", side_effect=lambda p: (captured_prompts.append(p), "POSH Act carries a ₹50,000 fine.")[1]):
+            resp = self.client.post("/chat", json={"message": "What is the penalty if a company has no ICC under POSH?"})
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("[Source: POSH_act.pdf]", captured_prompts[0])
+            self.assertIn("SOURCE ATTRIBUTION GUARD", captured_prompts[0])
+            self.assertIn("CROSS-ACT ISOLATION", captured_prompts[0])
 
 if __name__ == "__main__":
     unittest.main()
