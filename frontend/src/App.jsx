@@ -1,9 +1,18 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Check, FileText, LoaderCircle, LogOut, Mail, Menu,
+  Check, LoaderCircle, LogOut, Mail, Menu,
   MessageCircle, Plus, Scale, ShieldCheck, Sparkles, Trash2, X,
 } from 'lucide-react'
 import { supabase } from './lib/supabase'
+import InputBar from './components/InputBar'
+import UploadLimitModal from './components/UploadLimitModal'
+import {
+  DEFAULT_MULTI_DOC_PROMPT,
+  FILE_INPUT_ACCEPT,
+  MAX_DOC_CONTEXT_CHARS,
+  combineDocumentPayload,
+  validateSelectedFiles,
+} from './utils/documentUpload'
 
 const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '')
 
@@ -69,10 +78,11 @@ function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [authEmail, setAuthEmail] = useState('')
   const [authPassword, setAuthPassword] = useState('')
-  const [pendingFile, setPendingFile] = useState(null)
+  const [stagedFiles, setStagedFiles] = useState([])
+  const [uploadModal, setUploadModal] = useState(null)
   const [listening, setListening] = useState(false)
   const [uploading, setUploading] = useState(false)
-  const [guestDoc, setGuestDoc] = useState(null)
+  const [activeDocContext, setActiveDocContext] = useState(null)
 
   const token = session?.access_token || null
   const email = session?.user?.email || ''
@@ -87,6 +97,15 @@ function App() {
   const endRef = useRef(null)
   const inputRef = useRef(null)
   const fileRef = useRef(null)
+  const stagedFilesRef = useRef([])
+  const uploadQueueRef = useRef([])
+  const uploadWorkerActiveRef = useRef(false)
+  const uploadAbortRef = useRef(null)
+  const viewEpochRef = useRef(0)
+  const chatAbortRef = useRef(null)
+  const activeSessionIdRef = useRef(null)
+  const tokenRef = useRef(token)
+  tokenRef.current = token
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -105,12 +124,18 @@ function App() {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
       setSession(nextSession)
       if (event === 'SIGNED_IN' && nextSession) {
+        viewEpochRef.current += 1
+        chatAbortRef.current?.abort()
+        chatAbortRef.current = null
+        activeSessionIdRef.current = null
         setAuthOpen(false)
         setOauthBusy('')
         setError('')
-        setGuestDoc(null)
+        clearPendingUploads()
+        setActiveDocContext(null)
         setMessages([])
         setActiveSession(null)
+        setBusy(false)
       }
     })
 
@@ -148,22 +173,34 @@ function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  async function loadSessions(activeToken = token) {
+  async function loadSessions(activeToken = token, { silent = false } = {}) {
     if (!activeToken) return
     try {
       const data = await request('/sessions', { token: activeToken })
+      if (tokenRef.current !== activeToken) return
       setSessions(data.sessions || [])
     } catch (e) {
-      setError(e.message)
+      if (!silent) setError(e.message)
     }
   }
 
   async function openSession(session) {
+    const requestEpoch = ++viewEpochRef.current
+    if (!tokenRef.current) {
+      chatAbortRef.current?.abort()
+    }
+    chatAbortRef.current = null
+    clearPendingUploads()
+    activeSessionIdRef.current = session.id
     setActiveSession(session)
     setSidebarOpen(false)
     setError('')
+    setNotice('')
+    setActiveDocContext(null)
+    setBusy(false)
     try {
-      const data = await request(`/sessions/${session.id}/messages`, { token })
+      const data = await request(`/sessions/${session.id}/messages`, { token: tokenRef.current })
+      if (viewEpochRef.current !== requestEpoch) return
       setMessages((data.messages || []).map((m) => ({
         id: m.id,
         role: m.role?.toLowerCase() === 'user' ? 'user' : 'assistant',
@@ -171,18 +208,41 @@ function App() {
         documentName: m.document_name || null,
       })))
     } catch (e) {
+      if (viewEpochRef.current !== requestEpoch) return
       setError(e.message)
       setMessages([])
     }
   }
 
+  function clearPendingUploads() {
+    uploadQueueRef.current = []
+    if (uploadAbortRef.current) {
+      try {
+        uploadAbortRef.current.controller.abort()
+      } catch { /* ignore */ }
+      uploadAbortRef.current = null
+    }
+    stagedFilesRef.current = []
+    setStagedFiles([])
+    setUploadModal(null)
+  }
+
   function newConversation() {
+    const isGuestSession = !tokenRef.current
+    viewEpochRef.current += 1
+    if (isGuestSession) {
+      chatAbortRef.current?.abort()
+    }
+    chatAbortRef.current = null
+    clearPendingUploads()
+    activeSessionIdRef.current = null
     setActiveSession(null)
     setMessages([])
-    setGuestDoc(null)
+    setActiveDocContext(null)
     setDraft('')
     setError('')
     setNotice('')
+    setBusy(false)
     setSidebarOpen(false)
     setTimeout(() => inputRef.current?.focus(), 60)
   }
@@ -253,6 +313,10 @@ function App() {
   }
 
   async function signOut() {
+    viewEpochRef.current += 1
+    chatAbortRef.current?.abort()
+    chatAbortRef.current = null
+    activeSessionIdRef.current = null
     try {
       await supabase.auth.signOut()
     } catch { /* ignore */ }
@@ -262,7 +326,9 @@ function App() {
     setSessions([])
     setActiveSession(null)
     setMessages([])
-    setGuestDoc(null)
+    clearPendingUploads()
+    setActiveDocContext(null)
+    setBusy(false)
   }
 
   async function removeSession(event, session) {
@@ -276,10 +342,143 @@ function App() {
     }
   }
 
-  async function sendMessage(text = draft, activeToken = token, doc = null) {
+  function updateStagedFile(id, patch) {
+    const next = stagedFilesRef.current.map((item) =>
+      item.id === id ? { ...item, ...patch } : item
+    )
+    stagedFilesRef.current = next
+    setStagedFiles(next)
+  }
+
+  function removeStagedFile(id) {
+    const next = stagedFilesRef.current.filter((item) => item.id !== id)
+    stagedFilesRef.current = next
+    setStagedFiles(next)
+    uploadQueueRef.current = uploadQueueRef.current.filter((item) => item.id !== id)
+    if (uploadAbortRef.current?.id === id) {
+      try {
+        uploadAbortRef.current.controller.abort()
+      } catch { /* ignore */ }
+    }
+  }
+
+  async function processUploadQueue() {
+    if (uploadWorkerActiveRef.current) return
+    uploadWorkerActiveRef.current = true
+    setUploading(true)
+    try {
+      while (uploadQueueRef.current.length > 0) {
+        const nextJob = uploadQueueRef.current.shift()
+        if (!stagedFilesRef.current.some((item) => item.id === nextJob.id)) {
+          continue
+        }
+
+        const controller = new AbortController()
+        uploadAbortRef.current = { id: nextJob.id, controller }
+        updateStagedFile(nextJob.id, { status: 'uploading', error: '' })
+
+        try {
+          const formData = new FormData()
+          formData.append('file', nextJob.file)
+          const data = await request('/upload', {
+            method: 'POST',
+            token: tokenRef.current,
+            body: formData,
+            signal: controller.signal,
+          })
+          if (!data.extracted_text?.trim()) {
+            throw new Error('No readable text was found. Try a clearer scan or image.')
+          }
+          if (stagedFilesRef.current.some((item) => item.id === nextJob.id)) {
+            updateStagedFile(nextJob.id, {
+              status: 'ready',
+              extractedText: data.extracted_text,
+              truncated: Boolean(data.truncated),
+              error: '',
+            })
+          }
+        } catch (err) {
+          if (err?.name === 'AbortError') {
+            continue
+          }
+          if (stagedFilesRef.current.some((item) => item.id === nextJob.id)) {
+            updateStagedFile(nextJob.id, {
+              status: 'error',
+              error: err?.message || 'Upload failed.',
+            })
+          }
+        } finally {
+          if (uploadAbortRef.current?.id === nextJob.id) {
+            uploadAbortRef.current = null
+          }
+        }
+      }
+    } finally {
+      uploadWorkerActiveRef.current = false
+      setUploading(false)
+    }
+  }
+
+  function stageAndUploadFiles(fileList) {
+    const { accepted, rejected } = validateSelectedFiles(fileList, stagedFilesRef.current)
+
+    if (rejected.length > 0) {
+      setUploadModal({
+        title:
+          rejected.length === 1
+            ? 'File could not be added'
+            : `${rejected.length} files could not be added`,
+        items: rejected,
+      })
+    }
+
+    if (accepted.length === 0) return
+
+    setError('')
+    setNotice('')
+    const newEntries = accepted.map((file) => ({
+      id: crypto.randomUUID(),
+      file,
+      name: file.name,
+      size: file.size,
+      status: 'queued',
+      extractedText: '',
+      truncated: false,
+      error: '',
+    }))
+
+    const nextStaged = [...stagedFilesRef.current, ...newEntries]
+    stagedFilesRef.current = nextStaged
+    setStagedFiles(nextStaged)
+
+    for (const entry of newEntries) {
+      uploadQueueRef.current.push({ id: entry.id, file: entry.file })
+    }
+    processUploadQueue()
+  }
+
+  function retryStagedFile(id) {
+    const target = stagedFilesRef.current.find((item) => item.id === id)
+    if (!target || target.status !== 'error') return
+    updateStagedFile(id, { status: 'queued', error: '' })
+    uploadQueueRef.current.push({ id: target.id, file: target.file })
+    processUploadQueue()
+  }
+
+  function clearActiveDocIndicator() {
+    setActiveDocContext(null)
+    if (token) {
+      setActiveSession((prev) => (prev ? { ...prev, document_name: null } : prev))
+      setNotice('Cleared active document indicator. Upload new file(s) to replace, or start New chat to detach saved session history.')
+    }
+  }
+
+  async function sendMessage(text = draft, activeToken = token, doc = null, options = {}) {
     const content = text.trim()
     if (!content || busy) return
 
+    const requestEpoch = viewEpochRef.current
+    const requestSessionId = activeSessionIdRef.current
     const isGuest = !activeToken
     const recentGuestHistory = isGuest
       ? messages.slice(-4).map((m) => ({
@@ -288,10 +487,23 @@ function App() {
         }))
       : null
 
-    const activeDoc = doc || (isGuest ? guestDoc : null)
+    const activeDoc = doc?.document_text
+      ? {
+          document_text: doc.document_text.slice(0, MAX_DOC_CONTEXT_CHARS),
+          document_name: doc.document_name,
+        }
+      : activeDocContext
+
+    const { stagedSnapshot = null, restoreDraftOnError = content } = options
 
     setDraft('')
     setError('')
+    setNotice('')
+    if (stagedSnapshot) {
+      stagedFilesRef.current = []
+      setStagedFiles([])
+    }
+
     const userMessage = {
       id: crypto.randomUUID(),
       role: 'user',
@@ -301,74 +513,140 @@ function App() {
     setMessages((current) => [...current, userMessage])
     setBusy(true)
 
+    const controller = new AbortController()
+    chatAbortRef.current = controller
+
     try {
       const payload = {
         message: content,
         ...(isGuest
           ? { guest_history: recentGuestHistory }
-          : { session_id: activeSession?.id || null }),
+          : { session_id: requestSessionId || null }),
         ...(activeDoc?.document_text
-          ? { document_text: activeDoc.document_text.slice(0, 6000), document_name: activeDoc.document_name }
+          ? {
+              document_text: activeDoc.document_text.slice(0, MAX_DOC_CONTEXT_CHARS),
+              document_name: activeDoc.document_name,
+            }
           : {}),
       }
       const data = await request('/chat', {
         method: 'POST',
         token: activeToken,
         body: JSON.stringify(payload),
+        signal: controller.signal,
       })
+
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null
+      }
+
+      if (viewEpochRef.current !== requestEpoch) {
+        if (!isGuest) {
+          await loadSessions(activeToken, { silent: true })
+          const resolvedSessionId = data.session_id || requestSessionId
+          if (resolvedSessionId && activeSessionIdRef.current === resolvedSessionId) {
+            const refreshEpoch = viewEpochRef.current
+            try {
+              const msgData = await request(`/sessions/${resolvedSessionId}/messages`, {
+                token: activeToken,
+              })
+              if (
+                viewEpochRef.current === refreshEpoch &&
+                activeSessionIdRef.current === resolvedSessionId
+              ) {
+                setMessages((msgData.messages || []).map((m) => ({
+                  id: m.id,
+                  role: m.role?.toLowerCase() === 'user' ? 'user' : 'assistant',
+                  content: m.content,
+                  documentName: m.document_name || null,
+                })))
+              }
+            } catch { /* ignore background refresh errors */ }
+          }
+        }
+        return
+      }
+
       setMessages((current) => [
         ...current,
         { id: crypto.randomUUID(), role: 'assistant', content: data.reply },
       ])
+      if (activeDoc?.document_text) {
+        setActiveDocContext(activeDoc)
+      }
       if (!isGuest) {
-        if (data.session_id && data.session_id !== activeSession?.id) {
+        if (data.session_id && data.session_id !== requestSessionId) {
+          activeSessionIdRef.current = data.session_id
           setActiveSession({
             id: data.session_id,
             title: content.length > 50 ? `${content.slice(0, 50)}...` : content,
+            document_name: activeDoc?.document_name || null,
           })
+        } else if (activeDoc?.document_name) {
+          setActiveSession((prev) =>
+            prev ? { ...prev, document_name: activeDoc.document_name } : prev
+          )
         }
         await loadSessions(activeToken)
       }
     } catch (e) {
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null
+      }
+      if (e?.name === 'AbortError' || viewEpochRef.current !== requestEpoch) {
+        return
+      }
       setError(e.message)
       setMessages((current) => current.filter((m) => m.id !== userMessage.id))
-      setDraft(content)
+      setDraft(restoreDraftOnError)
+      if (stagedSnapshot) {
+        stagedFilesRef.current = stagedSnapshot
+        setStagedFiles(stagedSnapshot)
+      }
     } finally {
-      setBusy(false)
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null
+      }
+      if (viewEpochRef.current === requestEpoch) {
+        setBusy(false)
+      }
     }
   }
 
-  async function analyzeFile(file) {
-    if (!file) return
-    setPendingFile(file)
-    setUploading(true)
-    setError('')
-    setNotice('')
-    const formData = new FormData()
-    formData.append('file', file)
-    try {
-      const data = await request('/upload', { method: 'POST', token, body: formData })
-      if (!data.extracted_text?.trim()) {
-        throw new Error('No readable text was found. Try a clearer scan or image.')
+  function handleComposerSubmit(overrideText = null) {
+    if (busy || uploading) return
+
+    const readyDocs = stagedFilesRef.current.filter((item) => item.status === 'ready')
+    const hasFailedDocs = stagedFilesRef.current.some((item) => item.status === 'error')
+    const rawText = overrideText !== null ? overrideText : draft
+    const trimmed = rawText.trim()
+
+    if (readyDocs.length === 0 && !trimmed) {
+      if (hasFailedDocs) {
+        setError('Please retry or remove the failed attachment(s), or type a question to send.')
       }
-      if (data.truncated) {
-        setNotice(`"${file.name}" was large — analyzed the first 30,000 characters.`)
-      }
-      const docPayload = { document_text: data.extracted_text, document_name: file.name }
-      if (!token) setGuestDoc(docPayload)
-      setPendingFile(null)
-      await sendMessage(
-        `Please review the uploaded document "${file.name}" and explain the key details, risks, deadlines, and what I should do next.`,
-        token,
-        docPayload
-      )
-    } catch (e) {
-      setError(e.message)
-      setPendingFile(null)
-    } finally {
-      setUploading(false)
-      if (fileRef.current) fileRef.current.value = ''
+      return
     }
+
+    if (readyDocs.length > 0) {
+      const combined = combineDocumentPayload(readyDocs)
+      const effectivePrompt = trimmed || DEFAULT_MULTI_DOC_PROMPT
+      sendMessage(
+        effectivePrompt,
+        token,
+        {
+          document_text: combined.document_text,
+          document_name: combined.document_name,
+        },
+        {
+          stagedSnapshot: stagedFilesRef.current,
+          restoreDraftOnError: trimmed,
+        }
+      )
+      return
+    }
+
+    sendMessage(trimmed, token)
   }
 
   function startVoiceInput(onTranscript) {
@@ -392,6 +670,15 @@ function App() {
     }
     recognition.start()
   }
+
+  const readyStagedDocs = useMemo(
+    () => stagedFiles.filter((item) => item.status === 'ready'),
+    [stagedFiles]
+  )
+  const combinedDocPreview = useMemo(
+    () => combineDocumentPayload(readyStagedDocs),
+    [readyStagedDocs]
+  )
 
   if (!authReady) {
     return (
@@ -424,7 +711,7 @@ function App() {
   const inChat = messages.length > 0
   const isGuest = !token
   const activeDocName =
-    guestDoc?.document_name ||
+    activeDocContext?.document_name ||
     activeSession?.document_name ||
     (() => {
       for (let i = messages.length - 1; i >= 0; i--) {
@@ -577,9 +864,15 @@ function App() {
         <input
           ref={fileRef}
           type="file"
-          accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+          multiple
+          accept={FILE_INPUT_ACCEPT}
           hidden
-          onChange={(event) => analyzeFile(event.target.files?.[0])}
+          onChange={(event) => {
+            if (event.target.files?.length) {
+              stageAndUploadFiles(event.target.files)
+            }
+            event.target.value = ''
+          }}
         />
 
         {!inChat ? (
@@ -610,23 +903,35 @@ function App() {
                 <StatusBanners
                   error={error}
                   notice={notice}
-                  pendingFile={pendingFile}
-                  uploading={uploading}
                   onClearError={() => setError('')}
                   onClearNotice={() => setNotice('')}
-                  onClearFile={() => { setPendingFile(null); setUploading(false) }}
                 />
-                <GlassPillForm
+                <InputBar
                   inputRef={inputRef}
                   value={draft}
                   onChange={setDraft}
-                  onSubmit={() => sendMessage()}
+                  onSubmit={() => handleComposerSubmit()}
                   onAttach={() => fileRef.current?.click()}
+                  onDropFiles={stageAndUploadFiles}
                   onVoice={() => startVoiceInput((t) => setDraft((c) => `${c}${c ? ' ' : ''}${t}`))}
                   listening={listening}
                   busy={busy}
                   uploading={uploading}
-                  placeholder="Ask anything about Indian law..."
+                  stagedFiles={stagedFiles}
+                  onRemoveStagedFile={removeStagedFile}
+                  onRetryStagedFile={retryStagedFile}
+                  isCombinedTruncated={combinedDocPreview.isCombinedTruncated}
+                  activeDocName={activeDocName}
+                  onClearActiveDoc={clearActiveDocIndicator}
+                  isGuest={isGuest}
+                  PaperclipIcon={UprightPaperclipIcon}
+                  MicIcon={FilledMicIcon}
+                  SendIcon={RightArrowIcon}
+                  placeholder={
+                    stagedFiles.length > 0
+                      ? 'Ask about the attached document(s) (or press Send to review)...'
+                      : 'Ask anything about Indian law...'
+                  }
                 />
                 <div className="prompt-chips">
                   {QUICK_PROMPTS.map((item) => (
@@ -634,7 +939,8 @@ function App() {
                       key={item.label}
                       type="button"
                       className="prompt-chip"
-                      onClick={() => sendMessage(item.prompt)}
+                      disabled={busy || uploading}
+                      onClick={() => handleComposerSubmit(item.prompt)}
                     >
                       <Sparkles size={12} />
                       <span>{item.label}</span>
@@ -682,23 +988,35 @@ function App() {
               <StatusBanners
                 error={error}
                 notice={notice}
-                pendingFile={pendingFile}
-                uploading={uploading}
                 onClearError={() => setError('')}
                 onClearNotice={() => setNotice('')}
-                onClearFile={() => { setPendingFile(null); setUploading(false) }}
               />
-              <GlassPillForm
+              <InputBar
                 inputRef={inputRef}
                 value={draft}
                 onChange={setDraft}
-                onSubmit={() => sendMessage()}
+                onSubmit={() => handleComposerSubmit()}
                 onAttach={() => fileRef.current?.click()}
+                onDropFiles={stageAndUploadFiles}
                 onVoice={() => startVoiceInput((t) => setDraft((c) => `${c}${c ? ' ' : ''}${t}`))}
                 listening={listening}
                 busy={busy}
                 uploading={uploading}
-                placeholder="Ask a follow-up question..."
+                stagedFiles={stagedFiles}
+                onRemoveStagedFile={removeStagedFile}
+                onRetryStagedFile={retryStagedFile}
+                isCombinedTruncated={combinedDocPreview.isCombinedTruncated}
+                activeDocName={activeDocName}
+                onClearActiveDoc={clearActiveDocIndicator}
+                isGuest={isGuest}
+                PaperclipIcon={UprightPaperclipIcon}
+                MicIcon={FilledMicIcon}
+                SendIcon={RightArrowIcon}
+                placeholder={
+                  stagedFiles.length > 0
+                    ? 'Ask about the attached document(s) (or press Send to review)...'
+                    : 'Ask a follow-up question...'
+                }
                 compact
               />
               <div className="disclaimer">
@@ -708,11 +1026,12 @@ function App() {
           </div>
         )}
       </main>
+      <UploadLimitModal modal={uploadModal} onClose={() => setUploadModal(null)} />
     </div>
   )
 }
 
-function StatusBanners({ error, notice, pendingFile, uploading, onClearError, onClearNotice, onClearFile }) {
+function StatusBanners({ error, notice, onClearError, onClearNotice }) {
   return (
     <>
       {error && (
@@ -728,70 +1047,7 @@ function StatusBanners({ error, notice, pendingFile, uploading, onClearError, on
           <button type="button" onClick={onClearNotice} aria-label="Dismiss"><X size={14} /></button>
         </div>
       )}
-      {pendingFile && (
-        <div className="file-chip">
-          <FileText size={14} />
-          <span>{pendingFile.name}</span>
-          {uploading && <LoaderCircle className="spin" size={14} />}
-          <button type="button" onClick={onClearFile} aria-label="Remove file"><X size={14} /></button>
-        </div>
-      )}
     </>
-  )
-}
-
-function GlassPillForm({
-  inputRef, value, onChange, onSubmit, onAttach, onVoice,
-  listening, busy, uploading, placeholder, compact = false,
-}) {
-  return (
-    <form
-      className={`glass-pill ${compact ? 'glass-pill-compact' : ''}`}
-      onSubmit={(e) => { e.preventDefault(); onSubmit() }}
-    >
-      <button
-        type="button"
-        className="pill-icon-btn"
-        onClick={onAttach}
-        disabled={busy || uploading}
-        aria-label="Attach document"
-        title="Upload PDF or image"
-      >
-        <UprightPaperclipIcon />
-      </button>
-
-      <input
-        ref={inputRef}
-        type="text"
-        className="pill-input"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        aria-label="Ask a legal question"
-        disabled={busy}
-      />
-
-      <div className="pill-actions">
-        <button
-          type="button"
-          className={`pill-icon-btn mic-btn ${listening ? 'listening' : ''}`}
-          onClick={onVoice}
-          aria-label="Voice input"
-          title="Voice input"
-        >
-          <FilledMicIcon />
-        </button>
-
-        <button
-          type="submit"
-          className="pill-send-btn"
-          disabled={busy || uploading}
-          aria-label="Send message"
-        >
-          {busy ? <LoaderCircle className="spin" size={19} /> : <RightArrowIcon />}
-        </button>
-      </div>
-    </form>
   )
 }
 
@@ -962,11 +1218,18 @@ export function getAttachedDocName(msg) {
 export function DocumentChip({ filename }) {
   if (!filename) return null
 
-  const isPdf = filename.toLowerCase().endsWith('.pdf')
-  const ext = filename.split('.').pop()?.toUpperCase() || 'DOC'
+  const parts = filename.split(',').map((s) => s.trim()).filter(Boolean)
+  const isMulti = parts.length > 1
+  const isPdf = !isMulti && filename.toLowerCase().endsWith('.pdf')
+  const ext = isMulti
+    ? `${parts.length} FILES`
+    : filename.split('.').pop()?.toUpperCase() || 'DOC'
 
   return (
-    <div className="document-chip mb-2 inline-flex max-w-full items-center gap-2.5 rounded-xl border border-sky-400/25 bg-[#121b30]/90 px-3 py-2 text-left shadow-sm backdrop-blur-sm">
+    <div
+      className="document-chip mb-2 inline-flex max-w-full items-center gap-2.5 rounded-xl border border-sky-400/25 bg-[#121b30]/90 px-3 py-2 text-left shadow-sm backdrop-blur-sm"
+      title={filename}
+    >
       <div
         className={`document-chip-icon ${
           isPdf ? 'doc-icon-pdf' : 'doc-icon-generic'
@@ -1083,12 +1346,15 @@ function FormattedText({ text }) {
 }
 
 function renderInline(text) {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
+  const parts = text.split(/(\*\*[^*]+\*\*|\*[^\s*](?:[^*\n]*[^\s*])?\*|`[^`]+`)/g)
   return parts.map((part, i) => {
-    if (part.startsWith('**') && part.endsWith('**')) {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
       return <strong key={i}>{part.slice(2, -2)}</strong>
     }
-    if (part.startsWith('`') && part.endsWith('`')) {
+    if (part.startsWith('*') && part.endsWith('*') && !part.startsWith('**') && part.length > 2) {
+      return <em key={i}>{part.slice(1, -1)}</em>
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
       return <code key={i} className="md-code">{part.slice(1, -1)}</code>
     }
     return part
