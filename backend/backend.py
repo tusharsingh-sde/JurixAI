@@ -1,7 +1,11 @@
 import os
+import shutil
 import uuid
 import logging
-from typing import Optional, Literal
+import base64
+import gc
+import tempfile
+from typing import Optional, Literal, Union, Any
 from dotenv import load_dotenv
 import re
 import hashlib
@@ -18,6 +22,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import _find_route_handler
 from langchain_chroma import Chroma
 from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_core.messages import HumanMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_google_genai.chat_models import (
     ChatGoogleGenerativeAIError,
@@ -28,8 +33,8 @@ from langchain_google_genai.chat_models import (
 from google.genai.errors import APIError as GenAIAPIError
 import httpx
 from supabase import create_client, Client
-import pdfplumber
-from PIL import Image
+import pypdfium2
+from PIL import Image, ImageOps
 import pytesseract
 import io
 import warnings
@@ -90,9 +95,14 @@ if not GEMINI_MODELS:
     GEMINI_MODELS = list(DEFAULT_GEMINI_MODELS)
 
 try:
-    MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "8"))
+    MAX_UPLOAD_MB = max(1, int(os.getenv("MAX_UPLOAD_MB", "30")))
 except ValueError:
-    MAX_UPLOAD_MB = 8
+    MAX_UPLOAD_MB = 30
+
+try:
+    MAX_OCR_PAGES = max(0, int(os.getenv("MAX_OCR_PAGES", "10")))
+except ValueError:
+    MAX_OCR_PAGES = 10
 
 try:
     MAX_MESSAGE_CHARS = int(os.getenv("MAX_MESSAGE_CHARS", "4000"))
@@ -188,9 +198,9 @@ except ValueError:
     MAX_HISTORY_MSG_CHARS = 700
 
 try:
-    MAX_DOC_CONTEXT_CHARS = int(os.getenv("MAX_DOC_CONTEXT_CHARS", "6000"))
+    MAX_DOC_CONTEXT_CHARS = max(1, int(os.getenv("MAX_DOC_CONTEXT_CHARS", "30000")))
 except ValueError:
-    MAX_DOC_CONTEXT_CHARS = 6000
+    MAX_DOC_CONTEXT_CHARS = 30000
 
 # Small Talk Detection & RAG Bypass
 _SMALL_TALK_TOKENS = {
@@ -256,21 +266,41 @@ USER'S MESSAGE:
 """
 
 # Tesseract OCR path configuration
-# 1. Custom path via TESSERACT_PATH environment variable
-# 2. Generic Windows fallbacks
-# 3. Default to system PATH (Linux / Docker / macOS / systems where tesseract is in PATH)
-custom_tesseract = os.getenv("TESSERACT_PATH")
-if custom_tesseract and os.path.exists(custom_tesseract):
-    pytesseract.pytesseract.tesseract_cmd = custom_tesseract
-elif os.name == "nt":
-    candidate_tesseract_paths = [
-        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-    ]
-    for candidate_path in candidate_tesseract_paths:
-        if os.path.exists(candidate_path):
-            pytesseract.pytesseract.tesseract_cmd = candidate_path
-            break
+# 1. Custom path via TESSERACT_CMD or TESSERACT_PATH environment variable
+# 2. System PATH (Linux / Docker / macOS / Windows when tesseract is on PATH)
+# 3. Generic Windows install locations fallback
+def _configure_tesseract_cmd(force: bool = False) -> Optional[str]:
+    """Resolve and assign pytesseract.pytesseract.tesseract_cmd from env or Windows fallback paths."""
+    custom_tesseract = (os.getenv("TESSERACT_CMD") or os.getenv("TESSERACT_PATH") or "").strip()
+    if custom_tesseract and (os.path.exists(custom_tesseract) or shutil.which(custom_tesseract)):
+        pytesseract.pytesseract.tesseract_cmd = custom_tesseract
+        return custom_tesseract
+
+    current_cmd = getattr(pytesseract.pytesseract, "tesseract_cmd", "tesseract")
+    if not force and current_cmd and current_cmd != "tesseract":
+        if os.path.exists(current_cmd) or shutil.which(current_cmd):
+            return current_cmd
+
+    if shutil.which("tesseract"):
+        pytesseract.pytesseract.tesseract_cmd = "tesseract"
+        return "tesseract"
+
+    if os.name == "nt":
+        local_appdata = os.getenv("LOCALAPPDATA", "")
+        candidate_tesseract_paths = [
+            os.path.join(local_appdata, "Programs", "Tesseract-OCR", "tesseract.exe") if local_appdata else "",
+            r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+        ]
+        for candidate_path in candidate_tesseract_paths:
+            if candidate_path and os.path.exists(candidate_path):
+                pytesseract.pytesseract.tesseract_cmd = candidate_path
+                return candidate_path
+
+    return None
+
+
+_configure_tesseract_cmd(force=True)
 
 # Supabase Clients:
 # 1. Admin client (service key): used for database queries and admin management
@@ -314,8 +344,8 @@ async def lifespan(app: FastAPI):
         db._collection.count(),
     )
     logger.info(
-        "JurixAI started with settings: models=%s, allowed_origins_count=%d, max_upload_mb=%d, max_message_chars=%d, max_guest_chars=%d, max_global_daily=%d, rag_candidate_k=%d, rag_top_k=%d, rag_max_distance=%.2f, max_rag_chars=%d, chroma_dir=%s",
-        GEMINI_MODELS, len(ALLOWED_ORIGINS), MAX_UPLOAD_MB, MAX_MESSAGE_CHARS, MAX_GUEST_MESSAGE_CHARS, MAX_GLOBAL_DAILY_REQUESTS, RAG_CANDIDATE_K, RAG_TOP_K, RAG_MAX_DISTANCE, MAX_RAG_CONTEXT_CHARS, CHROMA_DIR,
+        "JurixAI started with settings: models=%s, allowed_origins_count=%d, max_upload_mb=%d, max_ocr_pages=%d, max_doc_chars=%d, max_message_chars=%d, max_guest_chars=%d, max_global_daily=%d, rag_candidate_k=%d, rag_top_k=%d, rag_max_distance=%.2f, max_rag_chars=%d, chroma_dir=%s",
+        GEMINI_MODELS, len(ALLOWED_ORIGINS), MAX_UPLOAD_MB, MAX_OCR_PAGES, MAX_DOC_CONTEXT_CHARS, MAX_MESSAGE_CHARS, MAX_GUEST_MESSAGE_CHARS, MAX_GLOBAL_DAILY_REQUESTS, RAG_CANDIDATE_K, RAG_TOP_K, RAG_MAX_DISTANCE, MAX_RAG_CONTEXT_CHARS, CHROMA_DIR,
     )
     port_env = os.getenv("PORT")
     if port_env and FORWARDED_ALLOW_IPS == "127.0.0.1":
@@ -480,6 +510,8 @@ _model_cache: dict[str, ChatGoogleGenerativeAI] = {}
 _model_cache_lock = threading.Lock()
 _dead_models: set[str] = set()
 _dead_models_lock = threading.Lock()
+_unsupported_thinking_models: set[str] = set()
+_unsupported_thinking_models_lock = threading.Lock()
 
 
 class GeminiUpstreamUnavailableError(RuntimeError):
@@ -490,6 +522,12 @@ def reset_dead_models() -> None:
     """Clear the process-lifetime set of 404/retired Gemini models (useful in tests)."""
     with _dead_models_lock:
         _dead_models.clear()
+
+
+def reset_unsupported_thinking_models() -> None:
+    """Clear the process-lifetime set of models that rejected thinking_level (useful in tests)."""
+    with _unsupported_thinking_models_lock:
+        _unsupported_thinking_models.clear()
 
 
 def _supports_custom_temperature(model_name: str) -> bool:
@@ -557,20 +595,92 @@ def _is_transient_gemini_error(exc: BaseException) -> bool:
     return False
 
 
-def get_gemini_model(model_name: str, timeout: float = GEMINI_REQUEST_TIMEOUT) -> ChatGoogleGenerativeAI:
+def _supports_thinking_level(model_name: str) -> bool:
+    """Return True for Gemini 3.x/4.x flash-lite models not cached as rejecting thinking_level."""
+    normalized = (model_name or "").strip().lower().removeprefix("models/")
+    if not (normalized.startswith(("gemini-3", "gemini-4")) and "flash-lite" in normalized):
+        return False
+    with _unsupported_thinking_models_lock:
+        return model_name not in _unsupported_thinking_models and normalized not in _unsupported_thinking_models
+
+
+def _is_thinking_unsupported_error(exc: BaseException) -> bool:
+    """Return True when Gemini rejects thinking_level configuration (e.g. 400 INVALID_ARGUMENT)."""
+    for cur in _iter_exception_chain(exc):
+        msg = str(cur).lower()
+        if "thinking_level" in msg or ("thinking" in msg and ("400" in msg or "invalid" in msg or "unsupported" in msg or "not supported" in msg)):
+            return True
+    return False
+
+
+def _get_finish_reason(res: Any) -> str:
+    """Extract normalized uppercase finish_reason from a LangChain AIMessage response."""
+    meta = getattr(res, "response_metadata", None)
+    if isinstance(meta, dict) and meta.get("finish_reason") is not None:
+        fr = meta.get("finish_reason")
+        return str(getattr(fr, "name", fr)).strip().upper()
+    extra = getattr(res, "additional_kwargs", None)
+    if isinstance(extra, dict) and extra.get("finish_reason") is not None:
+        fr = extra.get("finish_reason")
+        return str(getattr(fr, "name", fr)).strip().upper()
+    return ""
+
+
+def _extract_gemini_text(res: Any) -> str:
+    """Extract plain text from a LangChain AIMessage response, ignoring hidden thinking blocks."""
+    content = getattr(res, "content", res)
+    if isinstance(content, list):
+        parts: list[str] = []
+        for p in content:
+            if isinstance(p, dict):
+                if p.get("type", "text") == "text":
+                    parts.append(str(p.get("text", "") or ""))
+            elif isinstance(p, str):
+                parts.append(p)
+        return "".join(parts)
+    return "" if content is None else str(content)
+
+
+def _describe_gemini_response_blocks(res: Any) -> list[Any]:
+    """Summarize raw content block types and keys for diagnostics without dumping sensitive text."""
+    content = getattr(res, "content", res)
+    if isinstance(content, list):
+        summary: list[Any] = []
+        for p in content:
+            if isinstance(p, dict):
+                summary.append({"type": p.get("type"), "keys": sorted(p.keys())})
+            else:
+                summary.append(type(p).__name__)
+        return summary
+    return [type(content).__name__]
+
+
+def get_gemini_model(
+    model_name: str,
+    timeout: float = GEMINI_REQUEST_TIMEOUT,
+    max_output_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    thinking_level: Optional[str] = None,
+) -> ChatGoogleGenerativeAI:
     """Return a cached ChatGoogleGenerativeAI instance safely across worker threads."""
-    cache_key = f"{model_name}_{timeout}_{GEMINI_MAX_OUTPUT_TOKENS}"
+    resolved_max_tokens = max_output_tokens if max_output_tokens is not None else GEMINI_MAX_OUTPUT_TOKENS
+    supports_temp = _supports_custom_temperature(model_name)
+    resolved_temp = (0.3 if temperature is None else temperature) if supports_temp else None
+    resolved_thinking = thinking_level if (thinking_level and _supports_thinking_level(model_name)) else None
+    cache_key = f"{model_name}_{timeout}_{resolved_max_tokens}_{resolved_temp}_{resolved_thinking}"
     with _model_cache_lock:
         if cache_key not in _model_cache:
             model_kwargs = {
                 "model": model_name,
                 "google_api_key": GEMINI_API_KEY,
-                "max_output_tokens": GEMINI_MAX_OUTPUT_TOKENS,
+                "max_output_tokens": resolved_max_tokens,
                 "max_retries": 1,
                 "timeout": timeout,
             }
-            if _supports_custom_temperature(model_name):
-                model_kwargs["temperature"] = 0.3
+            if resolved_temp is not None:
+                model_kwargs["temperature"] = resolved_temp
+            if resolved_thinking is not None:
+                model_kwargs["thinking_level"] = resolved_thinking
             _model_cache[cache_key] = ChatGoogleGenerativeAI(**model_kwargs)
         return _model_cache[cache_key]
 
@@ -588,11 +698,15 @@ def _get_rewrite_models() -> list[str]:
 
 
 def invoke_gemini(
-    prompt: str,
+    prompt: Any,
     timeout: float = GEMINI_REQUEST_TIMEOUT,
     models: Optional[list[str]] = None,
+    max_output_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    thinking_level: Optional[str] = None,
+    recitation_prompt: Any = None,
 ) -> str:
-    """Invoke Gemini across configured models with 404 retirement and bounded fallback time."""
+    """Invoke Gemini across configured models with 404 retirement, empty/RECITATION fallback, and bounded time."""
     configured = models if models else GEMINI_MODELS
     with _dead_models_lock:
         active_models = [m for m in configured if m not in _dead_models]
@@ -604,6 +718,38 @@ def invoke_gemini(
     start_time = time.monotonic()
     total_budget = max(timeout, min(GEMINI_TOTAL_TIMEOUT, timeout * max(len(active_models), 1)))
     last_err: Optional[Exception] = None
+    empty_response_count = 0
+
+    def _invoke_with_thinking_guard(model_name: str, msg_prompt: Any) -> Any:
+        model = get_gemini_model(
+            model_name,
+            timeout=timeout,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
+            thinking_level=thinking_level,
+        )
+        try:
+            return model.invoke(msg_prompt)
+        except Exception as invoke_err:
+            if thinking_level and _supports_thinking_level(model_name) and _is_thinking_unsupported_error(invoke_err):
+                normalized_name = model_name.strip().lower().removeprefix("models/")
+                with _unsupported_thinking_models_lock:
+                    _unsupported_thinking_models.add(model_name)
+                    _unsupported_thinking_models.add(normalized_name)
+                logger.warning(
+                    "Gemini model '%s' rejected thinking_level=%r; cached in _unsupported_thinking_models and retrying without it.",
+                    model_name,
+                    thinking_level,
+                )
+                fallback_model = get_gemini_model(
+                    model_name,
+                    timeout=timeout,
+                    max_output_tokens=max_output_tokens,
+                    temperature=temperature,
+                    thinking_level=None,
+                )
+                return fallback_model.invoke(msg_prompt)
+            raise
 
     for idx, model_name in enumerate(active_models):
         elapsed = time.monotonic() - start_time
@@ -617,12 +763,47 @@ def invoke_gemini(
             break
 
         try:
-            model = get_gemini_model(model_name, timeout=timeout)
-            res = model.invoke(prompt)
+            res = _invoke_with_thinking_guard(model_name, prompt)
+            extracted = _extract_gemini_text(res)
+            if not extracted.strip():
+                meta = getattr(res, "response_metadata", None)
+                finish_reason = _get_finish_reason(res) or None
+                logger.warning(
+                    "Gemini model '%s' returned empty text after 200 OK: finish_reason=%r, response_metadata=%r, content_blocks=%r.",
+                    model_name,
+                    finish_reason,
+                    meta,
+                    _describe_gemini_response_blocks(res),
+                )
+                if finish_reason == "RECITATION" and recitation_prompt is not None:
+                    logger.warning(
+                        "Gemini model '%s' blocked by RECITATION; retrying immediately on same model (ocr_mode=structured_fallback).",
+                        model_name,
+                    )
+                    retry_res = _invoke_with_thinking_guard(model_name, recitation_prompt)
+                    retry_extracted = _extract_gemini_text(retry_res)
+                    if retry_extracted.strip():
+                        logger.info(
+                            "Gemini invocation succeeded on anti-recitation retry: model=%s, ocr_mode=structured_fallback",
+                            model_name,
+                        )
+                        return retry_extracted
+                    retry_meta = getattr(retry_res, "response_metadata", None)
+                    retry_finish = _get_finish_reason(retry_res) or None
+                    logger.warning(
+                        "Gemini model '%s' anti-recitation retry also returned empty text: finish_reason=%r, response_metadata=%r, content_blocks=%r. Trying fallback model...",
+                        model_name,
+                        retry_finish,
+                        retry_meta,
+                        _describe_gemini_response_blocks(retry_res),
+                    )
+                else:
+                    logger.warning("Trying fallback model after empty response from '%s'...", model_name)
+                empty_response_count += 1
+                continue
+
             logger.info("Gemini invocation succeeded with model '%s'", model_name)
-            if isinstance(res.content, list):
-                return "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in res.content)
-            return str(res.content)
+            return extracted
         except Exception as e:
             last_err = e
             if _is_model_not_found_error(e):
@@ -639,6 +820,12 @@ def invoke_gemini(
         if _is_transient_gemini_error(last_err) or _is_model_not_found_error(last_err):
             raise GeminiUpstreamUnavailableError(str(last_err)) from last_err
         raise last_err
+    if empty_response_count > 0:
+        logger.warning(
+            "All active Gemini models (%s) returned empty text after 200 OK.",
+            active_models,
+        )
+        return ""
     raise GeminiUpstreamUnavailableError("All Gemini models failed to respond.")
 
 
@@ -789,18 +976,39 @@ _UNICODE_SCRIPT_RANGES: list[tuple[str, str, str, str]] = [
     ("Devanagari", "\u0900", "\u097f", "Devanagari"),
 ]
 
+_INTERNAL_TAG_NAME = (
+    r"(?:legal[\s_-]+context|uploaded[\s_-]+document|user[\s_-]+message|"
+    r"past[\s_-]+conversation|draft[\s_-]+reply)"
+)
+_INTERNAL_XML_TAG_ATOM = (
+    rf"(?:<\s*/?\s*{_INTERNAL_TAG_NAME}\s*>|&lt;\s*/?\s*{_INTERNAL_TAG_NAME}\s*&gt;)"
+)
+_SOURCE_CITATION_ATOM = r"`?\[\s*Sources?\s*:[^\]\n]+\]`?"
+_INTERNAL_XML_WRAPPED_RE = re.compile(
+    rf"`?\(\s*(?:(?:from|in|see|per|via|source\s*:)\s+)?(?:{_INTERNAL_XML_TAG_ATOM}\s*)+\)`?"
+    rf"|`?\(\s*{_INTERNAL_TAG_NAME}\s*\)`?"
+    rf"|`?\[\s*(?:(?:from|in|see|per|via|source\s*:)\s+)?(?:{_INTERNAL_XML_TAG_ATOM}\s*)+\]`?"
+    rf"|`?\[\s*{_INTERNAL_TAG_NAME}\s*\]`?",
+    re.IGNORECASE,
+)
 _INTERNAL_XML_TAGS_RE = re.compile(
-    r"`?<\s*/?\s*(?:legal_context|uploaded_document|user_message|past_conversation|draft_reply)\s*>`?"
-    r"|`?&lt;\s*/?\s*(?:legal_context|uploaded_document|user_message|past_conversation|draft_reply)\s*&gt;`?",
+    rf"`?{_INTERNAL_XML_TAG_ATOM}`?",
+    re.IGNORECASE,
+)
+_INTERNAL_SOURCE_CITATION_RE = re.compile(
+    rf"`?\(\s*(?:(?:from|in|see|per|via)\s+)?{_SOURCE_CITATION_ATOM}(?:\s*[,;]\s*{_SOURCE_CITATION_ATOM})*\s*\)`?"
+    rf"|{_SOURCE_CITATION_ATOM}",
     re.IGNORECASE,
 )
 
 
 def strip_internal_xml_tags(text: str) -> str:
-    """Strip any leaked internal XML delimiters (e.g. <legal_context>) from model replies."""
+    """Strip any leaked internal XML delimiters, parenthetical citations, and [Source: ...] tags from replies."""
     if not text:
         return ""
-    cleaned = _INTERNAL_XML_TAGS_RE.sub("", text)
+    cleaned = _INTERNAL_XML_WRAPPED_RE.sub("", text)
+    cleaned = _INTERNAL_XML_TAGS_RE.sub("", cleaned)
+    cleaned = _INTERNAL_SOURCE_CITATION_RE.sub("", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = re.sub(r" +([.,;:!?])", r"\1", cleaned)
     return cleaned.strip()
@@ -1490,8 +1698,8 @@ class GuestMessage(BaseModel):
 
 class UserRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=MAX_MESSAGE_CHARS)
-    document_text: Optional[str] = Field(default=None, max_length=30000)
-    document_name: Optional[str] = Field(default=None, max_length=255)
+    document_text: Optional[str] = Field(default=None)
+    document_name: Optional[str] = Field(default=None)
     session_id: Optional[str] = None
     guest_history: Optional[list[GuestMessage]] = Field(default=None, max_length=10)
 
@@ -1857,14 +2065,84 @@ def delete_session(session_id: str, user=Depends(get_current_user)):
 # Configure PIL safe limits to prevent decompression bomb denial-of-service
 Image.MAX_IMAGE_PIXELS = 25_000_000
 warnings.simplefilter('error', Image.DecompressionBombWarning)
-MAX_IMAGE_DIMENSION = 2000
+MAX_IMAGE_DIMENSION = 2048
+PDF_RENDER_DPI = 150
+OCR_JPEG_QUALITY = 85
+MIN_DIGITAL_PAGE_CHARS = 40
+UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB disk-streaming chunks
 
 OCR_TIMEOUT_SECONDS = 15
+try:
+    OCR_VISION_TIMEOUT = max(10.0, float(os.getenv("OCR_VISION_TIMEOUT", str(GEMINI_REQUEST_TIMEOUT))))
+except ValueError:
+    OCR_VISION_TIMEOUT = GEMINI_REQUEST_TIMEOUT
+
+try:
+    OCR_MAX_OUTPUT_TOKENS = max(GEMINI_MAX_OUTPUT_TOKENS, int(os.getenv("OCR_MAX_OUTPUT_TOKENS", "8192")))
+except ValueError:
+    OCR_MAX_OUTPUT_TOKENS = max(GEMINI_MAX_OUTPUT_TOKENS, 8192)
+
+OCR_THINKING_LEVEL = (os.getenv("OCR_THINKING_LEVEL", "minimal") or "").strip().lower() or None
+
+_ALLOWED_UPLOAD_MIME_TYPES: dict[str, set[str]] = {
+    ".pdf": {"application/pdf", "application/x-pdf", "application/octet-stream"},
+    ".jpg": {"image/jpeg", "image/jpg", "image/pjpeg", "application/octet-stream"},
+    ".jpeg": {"image/jpeg", "image/jpg", "image/pjpeg", "application/octet-stream"},
+    ".png": {"image/png", "image/x-png", "application/octet-stream"},
+    ".webp": {"image/webp", "application/octet-stream"},
+}
+
+_OCR_VISION_PROMPT = (
+    "Extract all readable text, headings, fields, names, dates, numbers, stamps, and clauses "
+    "visible in this document image in their original language and script. "
+    "Output plain text only, with no extra commentary. "
+    "Mark unreadable handwriting as [illegible]."
+)
+
+_OCR_VISION_STRUCTURED_PROMPT = (
+    "Analyze this document image and extract all factual information as structured key-value notes "
+    "in the document's original language and script (Document Type, Issuing Authority, "
+    "Reference/Certificate Numbers, Names & Parties, Dates, Locations, Monetary Amounts, "
+    "Key Statements/Clauses, Stamps/Attestations, and Signatures). "
+    "Paraphrase standard boilerplate slightly rather than copying long passages verbatim. "
+    "Mark unreadable handwriting as [illegible]. "
+    "Output plain structured notes only with no conversational filler."
+)
+
+
+class DocumentOCRServiceUnavailableError(RuntimeError):
+    """Raised when both Gemini Vision OCR and Tesseract fallback fail or are unavailable."""
+
+
+def _matches_image_magic_bytes(ext: str, head: bytes) -> bool:
+    """Validate leading magic bytes for supported image formats."""
+    if ext == ".png":
+        return head.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in (".jpg", ".jpeg"):
+        return head.startswith(b"\xff\xd8\xff")
+    if ext == ".webp":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    return False
+
+
+def _normalize_extracted_text(text: str) -> str:
+    """Normalize whitespace cleanly while preserving line breaks and table formatting."""
+    if not text:
+        return ""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t\f\v]+", " ", line).strip() for line in text.split("\n")]
+    normalized = "\n".join(lines)
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    return normalized.strip()
+
 
 def run_tesseract_ocr(image: Image.Image) -> str:
     """Run OCR with 'eng+hin' languages and a strict timeout, falling back to 'eng' if Hindi data is missing."""
+    _configure_tesseract_cmd(force=False)
     try:
         return pytesseract.image_to_string(image, lang="eng+hin", timeout=OCR_TIMEOUT_SECONDS)
+    except pytesseract.TesseractNotFoundError:
+        raise
     except RuntimeError as timeout_err:
         logger.warning("Tesseract OCR timed out after %ds: %s", OCR_TIMEOUT_SECONDS, timeout_err)
         raise HTTPException(status_code=504, detail="Document OCR timed out. Please try a smaller or clearer file.")
@@ -1878,75 +2156,405 @@ def run_tesseract_ocr(image: Image.Image) -> str:
         logger.warning("OCR failed with 'eng+hin', attempting fallback to 'eng': %s", e)
         return pytesseract.image_to_string(image, lang="eng", timeout=OCR_TIMEOUT_SECONDS)
 
-def extract_document_text_sync(filename: str, content: bytes) -> tuple[str, bool]:
-    extracted_text = ""
-    was_truncated = False
-    lower_name = filename.lower()
 
-    if lower_name.endswith(".pdf"):
+def _build_vision_ocr_message(prompt_text: str, mime_type: str, b64_data: str) -> HumanMessage:
+    """Construct a LangChain multimodal HumanMessage for Gemini Vision OCR."""
+    return HumanMessage(
+        content=[
+            {"type": "text", "text": prompt_text},
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime_type};base64,{b64_data}"},
+            },
+        ]
+    )
+
+
+def run_gemini_vision_ocr(image_bytes: bytes, mime_type: str = "image/jpeg") -> str:
+    """Extract document text across Indian scripts and English via Gemini Vision fallback chain."""
+    b64_data = base64.b64encode(image_bytes).decode("ascii")
+    message = _build_vision_ocr_message(_OCR_VISION_PROMPT, mime_type, b64_data)
+    structured_message = _build_vision_ocr_message(_OCR_VISION_STRUCTURED_PROMPT, mime_type, b64_data)
+    sig = inspect.signature(invoke_gemini)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if "max_output_tokens" in sig.parameters or has_var_kw:
+        invoke_kwargs: dict[str, Any] = {
+            "timeout": OCR_VISION_TIMEOUT,
+            "models": GEMINI_MODELS,
+            "max_output_tokens": OCR_MAX_OUTPUT_TOKENS,
+            "temperature": 0.0,
+        }
+        if "thinking_level" in sig.parameters or has_var_kw:
+            invoke_kwargs["thinking_level"] = OCR_THINKING_LEVEL
+        if "recitation_prompt" in sig.parameters or has_var_kw:
+            invoke_kwargs["recitation_prompt"] = [structured_message]
+        text = invoke_gemini([message], **invoke_kwargs)
+    else:
+        text = invoke_gemini([message])
+
+    cleaned = (text or "").strip()
+    if not cleaned:
+        logger.warning("Gemini Vision OCR returned empty text across configured models %s.", GEMINI_MODELS)
+    return cleaned
+
+
+def _prepare_image_for_ocr(image: Image.Image) -> tuple[Image.Image, bytes]:
+    """Normalize EXIF orientation, bound longest edge to MAX_IMAGE_DIMENSION, and encode RGB JPEG."""
+    try:
+        working = ImageOps.exif_transpose(image)
+    except Exception:
+        working = image
+
+    if working.width > MAX_IMAGE_DIMENSION or working.height > MAX_IMAGE_DIMENSION:
+        if working is image:
+            working = image.copy()
+        working.thumbnail((MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION), Image.Resampling.LANCZOS)
+
+    if working.mode in ("RGBA", "LA") or (working.mode == "P" and "transparency" in working.info):
+        rgba = working.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        rgba.close()
+        if working is not image:
+            working.close()
+        working = bg
+    elif working.mode != "RGB":
+        converted = working.convert("RGB")
+        if working is not image:
+            working.close()
+        working = converted
+    elif working is image:
+        working = image.copy()
+
+    jpeg_buf = io.BytesIO()
+    try:
+        working.save(jpeg_buf, format="JPEG", quality=OCR_JPEG_QUALITY, optimize=True)
+        jpeg_bytes = jpeg_buf.getvalue()
+    finally:
+        jpeg_buf.close()
+
+    return working, jpeg_bytes
+
+
+def _ocr_prepared_image_with_fallback(
+    prepared_img: Image.Image,
+    jpeg_bytes: bytes,
+    allow_vision: bool = True,
+) -> tuple[str, str, bool]:
+    """Run Gemini Vision OCR on an already-validated image and fall back cleanly to Tesseract."""
+    vision_still_available = allow_vision
+    if allow_vision:
         try:
-            with pdfplumber.open(io.BytesIO(content)) as pdf:
-                total_pages = len(pdf.pages)
-                if total_pages > 30:
-                    was_truncated = True
-                for page in pdf.pages[:30]:
-                    page_text = page.extract_text()
-                    if page_text:
-                        extracted_text += page_text + "\n"
+            vision_text = run_gemini_vision_ocr(jpeg_bytes, mime_type="image/jpeg")
+            if vision_text and vision_text.strip():
+                return vision_text.strip(), "gemini_vision", True
+            logger.warning("Gemini Vision OCR produced empty output; falling back to Tesseract.")
+        except Exception as vision_err:
+            is_upstream_down = isinstance(vision_err, GeminiUpstreamUnavailableError) or _is_transient_gemini_error(vision_err)
+            logger.warning("Gemini Vision OCR failed (%s); falling back to Tesseract.", vision_err)
+            if is_upstream_down:
+                vision_still_available = False
 
-                # OCR fallback for scanned PDFs with no embedded text (reuses open handle)
-                if not extracted_text.strip():
-                    logger.info("PDF has no embedded text; falling back to OCR on first 8 pages.")
-                    if total_pages > 8:
-                        was_truncated = True
-                    for page in pdf.pages[:8]:
+    try:
+        tess_text = (run_tesseract_ocr(prepared_img) or "").strip()
+    except HTTPException:
+        raise
+    except pytesseract.TesseractNotFoundError as not_found_err:
+        logger.error("Tesseract binary not found during OCR fallback: %s", not_found_err)
+        raise DocumentOCRServiceUnavailableError(
+            "Document OCR service is temporarily unavailable. Please try again shortly."
+        ) from not_found_err
+    except Exception as tess_err:
+        logger.error("Tesseract OCR fallback failed: %s", tess_err)
+        raise DocumentOCRServiceUnavailableError(
+            "Document OCR service is temporarily unavailable. Please try again shortly."
+        ) from tess_err
+
+    if tess_text:
+        return tess_text, "tesseract_fallback", vision_still_available
+    return "", "none", vision_still_available
+
+
+def _ocr_image_with_fallback(
+    image: Image.Image,
+    allow_vision: bool = True,
+) -> tuple[str, str, bool]:
+    """Prepare a PIL image and run Gemini Vision OCR with Tesseract fallback."""
+    prepared_img: Optional[Image.Image] = None
+    jpeg_bytes: bytes = b""
+    try:
+        prepared_img, jpeg_bytes = _prepare_image_for_ocr(image)
+        return _ocr_prepared_image_with_fallback(prepared_img, jpeg_bytes, allow_vision=allow_vision)
+    finally:
+        jpeg_bytes = b""
+        if prepared_img is not None:
+            try:
+                prepared_img.close()
+            except Exception:
+                pass
+            del prepared_img
+
+
+def _extract_document_from_path_sync(
+    filename: str,
+    file_path: str,
+    file_size_bytes: Optional[int] = None,
+) -> tuple[str, bool]:
+    """Extract document text from disk using 2GB-RAM-safe page streaming and Vision OCR + Tesseract fallback."""
+    lower_name = filename.lower()
+    ext = os.path.splitext(lower_name)[1]
+    actual_size = file_size_bytes if file_size_bytes is not None else os.path.getsize(file_path)
+    size_mb = actual_size / (1024 * 1024)
+
+    collected_chunks: list[str] = []
+    collected_chars = 0
+    was_truncated = False
+    pages_processed = 0
+    ocr_pages = 0
+    engines_used: set[str] = set()
+    had_ocr_service_failure = False
+
+    if ext == ".pdf":
+        pdf_doc = None
+        try:
+            pdf_doc = pypdfium2.PdfDocument(file_path)
+        except Exception as pdf_err:
+            err_msg = str(pdf_err).lower()
+            logger.warning("pypdfium2 failed opening PDF '%s': %s", filename, pdf_err)
+            if "password" in err_msg:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Password-protected PDFs are not supported. Please unlock the PDF and try again.",
+                )
+            raise HTTPException(status_code=400, detail="Invalid or corrupt PDF file.")
+
+        try:
+            total_pages = len(pdf_doc)
+            if total_pages == 0:
+                raise HTTPException(status_code=400, detail="Uploaded PDF contains no pages.")
+
+            vision_available = True
+            for page_idx in range(total_pages):
+                page = None
+                textpage = None
+                bitmap = None
+                page_img = None
+                did_render_ocr = False
+                try:
+                    page = pdf_doc[page_idx]
+                    textpage = page.get_textpage()
+                    raw_page_text = textpage.get_text_bounded() or ""
+                    textpage.close()
+                    textpage = None
+
+                    non_ws_count = sum(1 for ch in raw_page_text if not ch.isspace())
+                    page_text = ""
+
+                    if non_ws_count >= MIN_DIGITAL_PAGE_CHARS:
+                        page_text = _normalize_extracted_text(raw_page_text)
+                        if page_text:
+                            engines_used.add("digital")
+                        pages_processed += 1
+                    else:
+                        if ocr_pages >= MAX_OCR_PAGES:
+                            was_truncated = True
+                            break
+
+                        width_pts, height_pts = page.get_size()
+                        longest_pts = max(width_pts, height_pts, 1.0)
+                        render_scale = min(PDF_RENDER_DPI / 72.0, MAX_IMAGE_DIMENSION / longest_pts)
+                        bitmap = page.render(scale=render_scale)
+                        page_img = bitmap.to_pil()
+                        bitmap.close()
+                        bitmap = None
+                        did_render_ocr = True
+
+                        ocr_pages += 1
+                        pages_processed += 1
                         try:
-                            page_img = page.to_image(resolution=200).original
-                            if page_img.mode not in ("L", "RGB"):
-                                page_img = page_img.convert("RGB")
-                            ocr_text = run_tesseract_ocr(page_img)
+                            ocr_text, engine_name, vision_available = _ocr_image_with_fallback(
+                                page_img,
+                                allow_vision=vision_available,
+                            )
                             if ocr_text:
-                                extracted_text += ocr_text + "\n"
+                                page_text = _normalize_extracted_text(ocr_text)
+                                if engine_name != "none":
+                                    engines_used.add(engine_name)
                         except HTTPException:
                             raise
+                        except DocumentOCRServiceUnavailableError as ocr_unavail_err:
+                            had_ocr_service_failure = True
+                            logger.warning("OCR unavailable on scanned PDF page %d: %s", page_idx + 1, ocr_unavail_err)
                         except Exception as page_ocr_err:
-                            logger.warning("OCR failed on scanned PDF page: %s", page_ocr_err)
-        except HTTPException:
-            raise
-        except Exception as pdf_err:
-            logger.warning("pdfplumber failed extracting text: %s", pdf_err)
-            raise HTTPException(status_code=422, detail="Unable to parse PDF document.")
+                            had_ocr_service_failure = True
+                            logger.warning("OCR failed on scanned PDF page %d: %s", page_idx + 1, page_ocr_err)
 
-    elif lower_name.endswith((".png", ".jpg", ".jpeg")):
+                        if not page_text and raw_page_text.strip():
+                            page_text = _normalize_extracted_text(raw_page_text)
+                            if page_text:
+                                engines_used.add("digital")
+
+                    if page_text:
+                        sep_len = 2 if collected_chunks else 0
+                        collected_chunks.append(page_text)
+                        collected_chars += sep_len + len(page_text)
+
+                    if collected_chars >= MAX_DOC_CONTEXT_CHARS:
+                        if collected_chars > MAX_DOC_CONTEXT_CHARS or (page_idx + 1) < total_pages:
+                            was_truncated = True
+                        break
+                finally:
+                    if page_img is not None:
+                        try:
+                            page_img.close()
+                        except Exception:
+                            pass
+                        del page_img
+                    if bitmap is not None:
+                        try:
+                            bitmap.close()
+                        except Exception:
+                            pass
+                        del bitmap
+                    if textpage is not None:
+                        try:
+                            textpage.close()
+                        except Exception:
+                            pass
+                        del textpage
+                    if page is not None:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
+                        del page
+                    if did_render_ocr:
+                        gc.collect()
+        finally:
+            if pdf_doc is not None:
+                try:
+                    pdf_doc.close()
+                except Exception:
+                    pass
+
+    elif ext in (".png", ".jpg", ".jpeg", ".webp"):
+        pages_processed = 1
+        ocr_pages = 1
+        prepared_img: Optional[Image.Image] = None
+        jpeg_bytes: bytes = b""
         try:
-            image = Image.open(io.BytesIO(content))
-            # Downscale oversized images before OCR to bound memory and CPU usage
-            if image.width > MAX_IMAGE_DIMENSION or image.height > MAX_IMAGE_DIMENSION:
-                image.thumbnail((MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION), Image.Resampling.LANCZOS)
+            # Step A: decode & normalize pixels (corrupt/oversized images fail here with HTTP 400)
+            try:
+                with Image.open(file_path) as image:
+                    image.load()
+                    prepared_img, jpeg_bytes = _prepare_image_for_ocr(image)
+            except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+                logger.warning("Decompression bomb detected in uploaded image.")
+                raise HTTPException(
+                    status_code=400,
+                    detail="Image exceeds maximum dimensions (decompression bomb protection).",
+                )
+            except Exception as img_decode_err:
+                logger.warning("Image failed pixel decode/normalization: %s", img_decode_err)
+                raise HTTPException(status_code=400, detail="Invalid or corrupt image file.")
 
-            if image.mode not in ("L", "RGB"):
-                image = image.convert("RGB")
+            # Step B: run OCR on validated image (OCR unavailability raises HTTP 503, never 400)
+            try:
+                ocr_text, engine_name, _ = _ocr_prepared_image_with_fallback(
+                    prepared_img,
+                    jpeg_bytes,
+                    allow_vision=True,
+                )
+                if ocr_text:
+                    normalized = _normalize_extracted_text(ocr_text)
+                    if normalized:
+                        collected_chunks.append(normalized)
+                        collected_chars = len(normalized)
+                        if engine_name != "none":
+                            engines_used.add(engine_name)
+            except HTTPException:
+                raise
+            except DocumentOCRServiceUnavailableError as ocr_unavail_err:
+                raise HTTPException(status_code=503, detail=str(ocr_unavail_err))
+        finally:
+            jpeg_bytes = b""
+            if prepared_img is not None:
+                try:
+                    prepared_img.close()
+                except Exception:
+                    pass
+                del prepared_img
+            gc.collect()
 
-            extracted_text = run_tesseract_ocr(image)
-        except (Image.DecompressionBombError, Image.DecompressionBombWarning):
-            logger.warning("Decompression bomb detected in uploaded image.")
-            raise HTTPException(status_code=422, detail="Image exceeds maximum dimensions (decompression bomb protection).")
-        except Exception as ocr_err:
-            logger.warning("pytesseract failed during image OCR: %s", ocr_err)
-            raise HTTPException(status_code=422, detail="Unable to process image content.")
-
-    cleaned_text = " ".join(extracted_text.split())
-    if not cleaned_text:
-        raise HTTPException(
-            status_code=422,
-            detail="No readable text could be extracted from the document."
-        )
-
-    if len(cleaned_text) > 30000:
-        cleaned_text = cleaned_text[:30000]
+    cleaned_text = _normalize_extracted_text("\n\n".join(collected_chunks))
+    if len(cleaned_text) > MAX_DOC_CONTEXT_CHARS:
+        cleaned_text = cleaned_text[:MAX_DOC_CONTEXT_CHARS].rstrip()
         was_truncated = True
 
+    if len(engines_used) == 1:
+        ocr_engine = next(iter(engines_used))
+    elif len(engines_used) > 1:
+        ocr_engine = "mixed"
+    else:
+        ocr_engine = "none"
+
+    logger.info(
+        "Document upload processed: filename=%r, size_mb=%.2f, pages_processed=%d, ocr_pages=%d, ocr_engine=%s, extracted_chars=%d, truncated=%s",
+        filename,
+        size_mb,
+        pages_processed,
+        ocr_pages,
+        ocr_engine,
+        len(cleaned_text),
+        was_truncated,
+    )
+
+    if not cleaned_text:
+        if had_ocr_service_failure:
+            raise HTTPException(
+                status_code=503,
+                detail="Document OCR service is temporarily unavailable. Please try again shortly.",
+            )
+        if ext in (".png", ".jpg", ".jpeg", ".webp"):
+            raise HTTPException(
+                status_code=422,
+                detail="No readable text was detected in this image.",
+            )
+        raise HTTPException(
+            status_code=422,
+            detail="No readable text could be extracted from the document.",
+        )
+
     return cleaned_text, was_truncated
+
+
+def extract_document_text_sync(
+    filename: str,
+    source: Union[str, os.PathLike, bytes],
+    file_size_bytes: Optional[int] = None,
+) -> tuple[str, bool]:
+    """Extract text from a file path on disk (or bytes buffered to a temporary file)."""
+    if isinstance(source, (str, os.PathLike)):
+        return _extract_document_from_path_sync(filename, os.fspath(source), file_size_bytes=file_size_bytes)
+
+    ext = os.path.splitext(filename.lower())[1] or ".bin"
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp_file:
+            tmp_path = tmp_file.name
+            tmp_file.write(source)
+        return _extract_document_from_path_sync(
+            filename,
+            tmp_path,
+            file_size_bytes=len(source) if file_size_bytes is None else file_size_bytes,
+        )
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
 
 @app.post("/upload")
 @limiter.limit("20/minute")
@@ -1955,7 +2563,7 @@ async def process_document(
     file: UploadFile = File(...),
     user=Depends(get_optional_user),
 ):
-    """Upload a PDF or image document and extract its text content safely (supports guests & signed-in users)."""
+    """Upload a PDF or image document via disk streaming and extract text safely (supports guests & signed-in users)."""
     if user is not None:
         enforce_user_rate_limit(str(user.id), scope="upload", limit=10, window_seconds=60)
     else:
@@ -1967,6 +2575,8 @@ async def process_document(
             window_seconds=3600,
             detail="Guest limit reached. Please sign in for higher limits or try again later.",
         )
+
+    tmp_path: Optional[str] = None
     try:
         max_upload_bytes = MAX_UPLOAD_MB * 1024 * 1024
 
@@ -1977,82 +2587,130 @@ async def process_document(
                 if int(content_length) > max_upload_bytes:
                     raise HTTPException(
                         status_code=413,
-                        detail=f"File exceeds maximum allowed upload size of {MAX_UPLOAD_MB}MB."
+                        detail=f"File exceeds the {MAX_UPLOAD_MB} MB single-file limit.",
                     )
             except ValueError:
                 pass
 
-        # 2. Chunked streaming read with immediate abort to prevent memory bloat
-        chunk_size = 64 * 1024  # 64 KB
-        buffer = bytearray()
-        total_read = 0
-
-        while True:
-            chunk = await file.read(chunk_size)
-            if not chunk:
-                break
-            total_read += len(chunk)
-            if total_read > max_upload_bytes:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"File exceeds maximum allowed upload size of {MAX_UPLOAD_MB}MB."
-                )
-            buffer.extend(chunk)
-
-        content = bytes(buffer)
-        if len(content) == 0:
-            raise HTTPException(status_code=422, detail="Uploaded file is empty.")
-
+        # 2. Validate filename extension & MIME type before streaming to disk
         filename = (file.filename or "").strip()
         lower_name = filename.lower()
-        allowed_exts = (".pdf", ".png", ".jpg", ".jpeg")
+        ext = os.path.splitext(lower_name)[1]
 
-        if not any(lower_name.endswith(ext) for ext in allowed_exts):
+        if ext not in _ALLOWED_UPLOAD_MIME_TYPES:
             raise HTTPException(
                 status_code=400,
-                detail="Only PDF and image files (JPG/PNG/JPEG) are allowed."
+                detail="Only PDF and image files (JPG, JPEG, PNG, WEBP) are allowed.",
             )
 
-        # 3. Magic bytes & image header verification
-        if lower_name.endswith(".pdf"):
-            if not content.startswith(b"%PDF"):
-                raise HTTPException(status_code=422, detail="Invalid PDF file: Missing %PDF header.")
-        elif lower_name.endswith((".png", ".jpg", ".jpeg")):
-            try:
-                test_img = Image.open(io.BytesIO(content))
-                img_format = (test_img.format or "").upper()
-                test_img.verify()
-                if img_format not in ("PNG", "JPEG"):
+        raw_ct = (file.content_type or "").split(";")[0].strip().lower()
+        if raw_ct and raw_ct not in _ALLOWED_UPLOAD_MIME_TYPES[ext]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported MIME type '{raw_ct}' for {ext} upload.",
+            )
+
+        # 3. Stream UploadFile in 1 MB chunks to temp file on disk (never buffer 30 MB in RAM)
+        total_read = 0
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp_file:
+            tmp_path = tmp_file.name
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > max_upload_bytes:
                     raise HTTPException(
-                        status_code=422,
-                        detail="Invalid image format: Only PNG and JPEG images are allowed.",
+                        status_code=413,
+                        detail=f"File exceeds the {MAX_UPLOAD_MB} MB single-file limit.",
+                    )
+                tmp_file.write(chunk)
+
+        if total_read == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        # 4. Magic bytes & image header verification from disk
+        with open(tmp_path, "rb") as head_fp:
+            head = head_fp.read(16)
+
+        if ext == ".pdf":
+            if not head.startswith(b"%PDF"):
+                raise HTTPException(status_code=400, detail="Invalid PDF file: Missing %PDF header.")
+        else:
+            if not _matches_image_magic_bytes(ext, head):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid image format: Only JPG, JPEG, PNG, and WEBP images are allowed.",
+                )
+            try:
+                with Image.open(tmp_path) as test_img:
+                    img_format = (test_img.format or "").upper()
+                    test_img.verify()
+                expected_formats = {
+                    ".jpg": ("JPEG",),
+                    ".jpeg": ("JPEG",),
+                    ".png": ("PNG",),
+                    ".webp": ("WEBP",),
+                }[ext]
+                if img_format not in expected_formats:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Invalid image format: Only JPG, JPEG, PNG, and WEBP images are allowed.",
                     )
             except HTTPException:
                 raise
             except (Image.DecompressionBombError, Image.DecompressionBombWarning):
                 logger.warning("Decompression bomb detected during image verification.")
-                raise HTTPException(status_code=422, detail="Image exceeds maximum dimensions (decompression bomb protection).")
+                raise HTTPException(
+                    status_code=400,
+                    detail="Image exceeds maximum dimensions (decompression bomb protection).",
+                )
             except Exception as img_err:
                 logger.warning("Uploaded image failed verification: %s", img_err)
-                raise HTTPException(status_code=422, detail="Invalid or corrupt image file.")
+                raise HTTPException(status_code=400, detail="Invalid or corrupt image file.")
 
-        # 4. Offload heavy parsing to threadpool
-        cleaned_text, is_truncated = await run_in_threadpool(extract_document_text_sync, filename, content)
+        # 5. Offload heavy page-by-page extraction/OCR to threadpool reading from disk path
+        cleaned_text, is_truncated = await run_in_threadpool(
+            extract_document_text_sync,
+            filename,
+            tmp_path,
+            total_read,
+        )
 
         return {
             "status": "success",
             "filename": filename,
             "extracted_text": cleaned_text,
-            "truncated": is_truncated
+            "truncated": is_truncated,
         }
     except HTTPException:
         raise
     except Exception as e:
         logger.exception("Error processing uploaded document: %s", e)
         raise HTTPException(status_code=500, detail="Something went wrong, please try again.")
+    finally:
+        try:
+            await file.close()
+        except Exception:
+            pass
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError as cleanup_err:
+                logger.warning("Failed to remove temp upload file %s: %s", tmp_path, cleanup_err)
 
 
 #MAIN CHAT ENDPOINT
+
+def _truncate_doc_name(name: Optional[str]) -> str:
+    """Safely normalize and bound document_name to <= 255 chars for multi-doc payloads & DB columns."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return "Uploaded Document"
+    if len(cleaned) <= 255:
+        return cleaned
+    return cleaned[:252].rstrip(", ") + "..."
+
 
 @app.post("/chat")
 @limiter.limit("60/minute")
@@ -2101,9 +2759,9 @@ def chat_with_jurix(
 
         if user is None:
             # Ephemeral guest mode — no Supabase reads or writes
-            if body.document_text:
+            if body.document_text and body.document_text.strip():
                 active_doc_text = body.document_text[:MAX_DOC_CONTEXT_CHARS]
-                active_doc_name = (body.document_name or "Uploaded Document").strip()[:255]
+                active_doc_name = _truncate_doc_name(body.document_name)
 
             if body.guest_history:
                 recent_guest = body.guest_history[-MAX_HISTORY_MESSAGES:]
@@ -2131,12 +2789,12 @@ def chat_with_jurix(
                     raise HTTPException(status_code=404, detail="Session not found.")
                 session_data = res.data[0]
 
-            if body.document_text:
+            if body.document_text and body.document_text.strip():
                 active_doc_text = body.document_text[:MAX_DOC_CONTEXT_CHARS]
-                active_doc_name = (body.document_name or "Uploaded Document").strip()[:255]
+                active_doc_name = _truncate_doc_name(body.document_name)
             elif session_data and session_data.get("document_text"):
                 active_doc_text = session_data["document_text"][:MAX_DOC_CONTEXT_CHARS]
-                active_doc_name = session_data.get("document_name") or "Uploaded Document"
+                active_doc_name = _truncate_doc_name(session_data.get("document_name"))
 
             if not session_data:
                 short_title = user_msg[:50] + ("..." if len(user_msg) > 50 else "")
@@ -2153,7 +2811,7 @@ def chat_with_jurix(
                 update_payload = {}
                 if session_data.get("title") == "New Conversation":
                     update_payload["title"] = user_msg[:50] + ("..." if len(user_msg) > 50 else "")
-                if body.document_text:
+                if body.document_text and body.document_text.strip() and active_doc_text:
                     update_payload["document_text"] = active_doc_text
                     update_payload["document_name"] = active_doc_name
                 if update_payload:

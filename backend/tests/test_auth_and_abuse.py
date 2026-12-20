@@ -420,7 +420,7 @@ class TestAuthAndAbuse(unittest.TestCase):
             self.assertIn("Rental_Agreement.pdf", captured_prompts[0])
 
     def test_guest_history_and_context_budget_truncation(self):
-        """Guest history is capped to MAX_HISTORY_MESSAGES=4, 700 chars per message, doc text capped at 6000."""
+        """Guest history is capped to MAX_HISTORY_MESSAGES=4, 700 chars per message, doc text capped at MAX_DOC_CONTEXT_CHARS."""
         captured_prompts = []
         with patch("backend.invoke_gemini", side_effect=lambda p: (captured_prompts.append(p), "AI reply")[1]):
             mock_db = MagicMock()
@@ -432,7 +432,8 @@ class TestAuthAndAbuse(unittest.TestCase):
                 {"role": "User", "content": f"Turn {i} " + ("X" * 1000)}
                 for i in range(7)
             ]
-            long_doc = "D" * 10000
+            doc_cap = backend.MAX_DOC_CONTEXT_CHARS
+            long_doc = "D" * (doc_cap + 5000)
 
             resp = self.client.post("/chat", json={
                 "message": "Explain my legal notice",
@@ -455,9 +456,9 @@ class TestAuthAndAbuse(unittest.TestCase):
             # Thus "X" * 1000 should never appear intact
             self.assertNotIn("X" * 750, prompt)
 
-            # Injected document text should be truncated to MAX_DOC_CONTEXT_CHARS (6000)
-            self.assertNotIn("D" * 6500, prompt)
-            self.assertIn("D" * 6000, prompt)
+            # Injected document text should be truncated to MAX_DOC_CONTEXT_CHARS (30000)
+            self.assertNotIn("D" * (doc_cap + 500), prompt)
+            self.assertIn("D" * doc_cap, prompt)
 
     def test_rag_context_capped_at_budget(self):
         """Concatenated ChromaDB context is capped at MAX_RAG_CONTEXT_CHARS=3500."""
@@ -629,25 +630,125 @@ class TestAuthAndAbuse(unittest.TestCase):
         self.assertIn("Pure English", backend.detect_required_script("My landlord refused to refund my security deposit."))
 
     def test_xml_tag_leak_sanitizer(self):
-        """Post-processing removes accidental internal XML tags in raw and escaped forms."""
-        leaked = "This is not in <legal_context> or `<uploaded_document>` or &lt;user_message&gt; details</legal_context>."
+        """Post-processing removes accidental internal XML tags and parenthetical citations while preserving legal prose."""
+        leaked = (
+            "This is not in <legal_context> or `<uploaded_document>` or &lt;user_message&gt; "
+            "details</legal_context>. See Section 63 (<legal_context>) and (Legal Context), "
+            "plus (from <uploaded_document>) and `(Uploaded Document)`."
+        )
         cleaned = backend.strip_internal_xml_tags(leaked)
         self.assertNotIn("<legal_context>", cleaned)
         self.assertNotIn("</legal_context>", cleaned)
         self.assertNotIn("<uploaded_document>", cleaned)
         self.assertNotIn("&lt;user_message&gt;", cleaned)
-        self.assertIn("details.", cleaned)
+        self.assertNotIn("()", cleaned)
+        self.assertNotIn("Legal Context", cleaned)
+        self.assertNotIn("Uploaded Document", cleaned)
+        self.assertIn("See Section 63 and, plus and.", cleaned)
+        self.assertEqual(
+            backend.strip_internal_xml_tags("Section 138 applies (<legal_context>)."),
+            "Section 138 applies.",
+        )
+        self.assertEqual(
+            backend.strip_internal_xml_tags("Section 138 applies (Legal Context)."),
+            "Section 138 applies.",
+        )
+        self.assertEqual(
+            backend.strip_internal_xml_tags("Act, 2013 ([Source: POSH_act.pdf]) applies."),
+            "Act, 2013 applies.",
+        )
+        self.assertEqual(
+            backend.strip_internal_xml_tags("Under Section 26 [Source: POSH_act.pdf], fine is ₹50,000 (`[Source: BNS2023.pdf]`)."),
+            "Under Section 26, fine is ₹50,000.",
+        )
+        self.assertEqual(
+            backend.strip_internal_xml_tags("See clause [1] and [note] (from [Source: IPC.pdf], [Source: BSA2023.pdf])."),
+            "See clause [1] and [note].",
+        )
 
-        # End-to-end /chat strips leaked tags from model output automatically
+        normal_legal = "In the Indian legal context, Section 63(4)(c) of BSA 2023 applies (see Schedule I)."
+        self.assertEqual(backend.strip_internal_xml_tags(normal_legal), normal_legal)
+
+        # End-to-end /chat strips leaked tags and (<legal_context>) / (Legal Context) citations from output
         mock_db = MagicMock()
         doc_mock = MagicMock(page_content="Section 63 BSA electronic record.", metadata={"source": "BSA2023.pdf"})
         mock_db.similarity_search_with_score.return_value = [(doc_mock, 0.7)]
         app.state.db = mock_db
-        with patch("backend.invoke_gemini", return_value="Based on <legal_context>Section 63</legal_context>, screenshots are valid."):
+        with patch(
+            "backend.invoke_gemini",
+            return_value="Based on <legal_context>Section 63</legal_context> (<legal_context>), screenshots are valid (Legal Context).",
+        ):
             r = self.client.post("/chat", json={"message": "Are WhatsApp screenshots valid evidence?"})
             self.assertEqual(r.status_code, 200)
-            self.assertNotIn("<legal_context>", r.json()["reply"])
-            self.assertNotIn("</legal_context>", r.json()["reply"])
+            reply = r.json()["reply"]
+            self.assertNotIn("<legal_context>", reply)
+            self.assertNotIn("</legal_context>", reply)
+            self.assertNotIn("()", reply)
+            self.assertNotIn("Legal Context", reply)
+            self.assertIn("Based on Section 63, screenshots are valid.", reply)
+
+    def test_chat_multi_doc_boundary_truncates_safely_without_422_or_db_error(self):
+        """Multi-doc comma-joined names > 255 chars and text > MAX_DOC_CONTEXT_CHARS truncate cleanly without 422."""
+        long_doc_names = ", ".join(f"Legal_Annexure_Document_{i:02d}_Signed_Final.pdf" for i in range(12))
+        self.assertGreater(len(long_doc_names), 255)
+        combined_doc_text = ("Clause 1: Payment of Rs 50,000. " * 1500)  # > 45,000 chars
+        self.assertGreater(len(combined_doc_text), backend.MAX_DOC_CONTEXT_CHARS)
+
+        mock_db = MagicMock()
+        mock_db.similarity_search_with_score.return_value = []
+        app.state.db = mock_db
+
+        # 1. Guest mode does not raise 422
+        captured_prompts = []
+        with patch("backend.invoke_gemini", side_effect=lambda p: (captured_prompts.append(p), "Multi-doc summary")[1]):
+            resp_guest = self.client.post("/chat", json={
+                "message": "Summarize all uploaded agreements",
+                "document_name": long_doc_names,
+                "document_text": combined_doc_text,
+            })
+            self.assertEqual(resp_guest.status_code, 200)
+            doc_section = captured_prompts[0].split("<uploaded_document>\n")[1].split("\n</uploaded_document>")[0]
+            self.assertEqual(len(doc_section), backend.MAX_DOC_CONTEXT_CHARS)
+
+        # 2. Authenticated mode truncates document_name <= 255 and document_text <= MAX_DOC_CONTEXT_CHARS before DB insert
+        mock_user = MagicMock()
+        mock_user.id = "00000000-0000-0000-0000-000000000001"
+        mock_user.email = "multidoc@example.com"
+        app.dependency_overrides[backend.get_current_user] = lambda: mock_user
+        inserted_session_payloads = []
+        try:
+            def table_dispatch(table_name):
+                t_mock = MagicMock()
+                if table_name == "sessions":
+                    def mock_insert(payload):
+                        inserted_session_payloads.append(payload)
+                        ins = MagicMock()
+                        ins.execute.return_value.data = [{"id": "00000000-0000-0000-0000-000000000077"}]
+                        return ins
+                    t_mock.insert.side_effect = mock_insert
+                elif table_name == "messages":
+                    t_mock.insert.return_value.execute.return_value.data = [{"id": 1}]
+                return t_mock
+
+            with patch("backend.supabase.table", side_effect=table_dispatch), \
+                 patch("backend.get_history_for_prompt", return_value="No previous conversation."), \
+                 patch("backend.invoke_gemini", return_value="Authenticated multi-doc reply"):
+                resp_auth = self.client.post(
+                    "/chat",
+                    headers={"Authorization": "Bearer valid-token"},
+                    json={
+                        "message": "Review these files",
+                        "document_name": long_doc_names,
+                        "document_text": combined_doc_text,
+                    },
+                )
+                self.assertEqual(resp_auth.status_code, 200)
+                self.assertEqual(len(inserted_session_payloads), 1)
+                saved = inserted_session_payloads[0]
+                self.assertLessEqual(len(saved["document_name"]), 255)
+                self.assertEqual(len(saved["document_text"]), backend.MAX_DOC_CONTEXT_CHARS)
+        finally:
+            app.dependency_overrides.pop(backend.get_current_user, None)
 
     def test_rewrite_routes_to_secondary_flash_lite_first(self):
         """Query rewrite prioritizes secondary flash-lite model to preserve primary model RPM."""
