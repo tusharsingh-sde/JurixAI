@@ -1996,97 +1996,406 @@ button:focus-visible, input:focus-visible {
 }
 
 /* =========================================================
-   RESPONSIVE DESIGN
+   RESPONSIVE DESIGN (Tablet, Mobile & Touch Devices)
    ========================================================= */
+@media (hover: none), (max-width: 768px) {
+  /* Make sidebar delete button visible on touch devices */
+  .session-delete {
+    opacity: 0.72;
+    padding: 4px;
+  }
+}
+
 @media (max-width: 900px) {
   .hero-content {
     padding-left: 28px;
     max-width: 78%;
   }
+
   .justice-statue {
-    height: 76%;
+    height: 74%;
     max-width: 75%;
     right: -4%;
   }
 }
 
-@media (max-width: 640px) {
-  .hero-content {
-    padding: 64px 20px 0;
-    max-width: 100%;
+@media (max-width: 768px) {
+  /* Allow landing & auth screens to scroll smoothly on short screens / open keyboards */
+  .cobalt-shell:not(.mode-chat) {
+    height: auto;
+    min-height: 100dvh;
+    overflow-x: clip;
+    overflow-y: auto;
+    align-items: stretch;
   }
-  .jurix-brand {
-    gap: 12px;
+
+  .workspace-hero {
+    height: auto;
+    min-height: 100dvh;
+    align-items: stretch;
   }
-  .jurix-scales {
-    width: 62px;
+
+  .hero-stage {
+    height: auto;
+    min-height: 100dvh;
+    overflow-x: clip;
+    overflow-y: visible;
+    gap: 24px;
   }
-  .jurix-wordmark {
-    font-size: 32px;
+
+  /* Soft vertical gradient scrim for mobile so Lady Justice glows cleanly on lower-right */
+  .hero-stage::after {
+    background:
+      linear-gradient(
+        180deg,
+        rgba(9, 13, 22, 0.78) 0%,
+        rgba(9, 13, 22, 0.35) 38%,
+        rgba(9, 13, 22, 0.16) 56%,
+        rgba(9, 13, 22, 0.86) 80%,
+        #090d16 100%
+      ),
+      linear-gradient(
+        90deg,
+        rgba(9, 13, 22, 0.84) 0%,
+        rgba(9, 13, 22, 0.42) 48%,
+        rgba(9, 13, 22, 0.08) 100%
+      );
   }
-  .hero-headline {
-    font-size: clamp(42px, 12vw, 60px);
-    margin-top: 18px;
+
+  .topbar {
+    height: 58px;
+    padding: 10px 14px;
+    gap: 8px;
   }
-  .hero-tagline {
-    font-size: 12.5px;
-    margin-top: 10px;
+
+  .topbar-landing {
+    background: linear-gradient(180deg, rgba(9, 13, 22, 0.92) 0%, rgba(9, 13, 22, 0.45) 72%, transparent 100%);
   }
-  .justice-statue {
-    height: 52%;
-    max-width: 90%;
-    right: -10%;
-    opacity: 0.2;
+
+  .topbar-right {
+    gap: 8px;
   }
-  .hero-bottom {
-    padding: 0 14px 14px;
+
+  .topbar-new-btn,
+  .topbar-signin-btn {
+    height: 34px;
+    padding: 0 12px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .secure-pill,
+  .topbar-doc-pill {
+    display: none !important;
+  }
+
+  .sidebar {
+    width: min(296px, 84vw);
+    padding: 16px 14px max(16px, env(safe-area-inset-bottom));
+  }
+
+  /* Active Chat mobile layout */
+  .chat-stage {
+    padding-top: 58px;
+  }
+
+  .chat-scroll {
+    padding: 16px 14px 20px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .message-list {
+    gap: 20px;
+    padding-bottom: 18px;
+  }
+
+  .message-row {
     gap: 10px;
   }
-  .hero-composer-wrap {
+
+  .user-message-wrap {
+    max-width: 88%;
+  }
+
+  .user-bubble {
+    padding: 10px 14px;
+    font-size: 14.5px;
+    line-height: 1.55;
+    border-radius: 18px 18px 4px 18px;
+    overflow-wrap: anywhere;
+  }
+
+  .assistant-avatar {
+    width: 28px;
+    height: 28px;
+  }
+
+  .message-body {
+    max-width: calc(100% - 38px);
+  }
+
+  .assistant-bubble {
+    font-size: 14.5px;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+  }
+
+  .md-heading {
+    font-size: 15px;
+  }
+
+  .md-list {
+    padding-left: 18px;
+  }
+
+  .md-code {
+    word-break: break-word;
+  }
+
+  .document-chip-name {
+    max-width: min(200px, 55vw);
+  }
+
+  .chat-footer {
     width: 100%;
+    padding: 10px 12px max(12px, env(safe-area-inset-bottom));
   }
-  .glass-pill {
-    height: 56px;
-    padding: 0 6px 0 12px;
-  }
-  .pill-send-btn {
-    width: 42px;
-    height: 42px;
-  }
-  .prompt-chip {
+
+  .guest-nudge-bar {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding: 8px 12px;
     font-size: 11px;
-    padding: 6px 10px;
   }
-  .hero-micro-footer {
-    font-size: 10px;
+
+  .disclaimer {
+    margin-top: 7px;
+    font-size: 10.5px;
+    line-height: 1.35;
   }
-  .secure-pill {
-    display: none;
+
+  /* Prevent iOS Safari zoom on input focus while keeping placeholder compact */
+  .pill-input,
+  .auth-form input {
+    font-size: 16px;
   }
+
+  .pill-input::placeholder {
+    font-size: 14px;
+  }
+
+  /* Allow long error/notice messages to wrap cleanly instead of clipping */
+  .status-banner span {
+    white-space: normal;
+    line-height: 1.4;
+  }
+
+  /* Auth screen mobile scrolling */
+  .auth-stage {
+    min-height: 100dvh;
+    height: auto;
+    padding: 72px 16px max(24px, env(safe-area-inset-bottom));
+    justify-content: center;
+  }
+
   .auth-bg-brand {
     display: none;
   }
-  .auth-card {
-    position: relative;
-    inset: auto;
-    transform: none;
-    width: 100%;
-    max-width: 390px;
-    padding: 26px 22px 20px;
+
+  .auth-back-btn {
+    top: 14px;
+    right: 14px;
+    height: 34px;
+    padding: 0 12px;
   }
+
+  .auth-card {
+    width: 100%;
+    max-width: 396px;
+    padding: 24px 20px 20px;
+  }
+
+  /* Upload Guard modal fits small screens safely */
+  .upload-modal-backdrop {
+    padding: 12px;
+  }
+
+  .upload-modal-card {
+    width: 100%;
+    max-width: 420px;
+    max-height: 85dvh;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .upload-modal-list {
+    flex: 1;
+    min-height: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .hero-content,
+  .hero-stage-authed .hero-content {
+    padding: 68px 18px 0;
+    max-width: 100%;
+  }
+
+  .jurix-brand {
+    gap: 12px;
+  }
+
+  .jurix-scales {
+    width: 64px;
+  }
+
+  .jurix-title-row {
+    padding-top: 18px;
+  }
+
+  .jurix-gavel {
+    width: 24px;
+    top: 0;
+  }
+
+  .jurix-wordmark {
+    font-size: 32px;
+  }
+
+  .jurix-subtitle {
+    font-size: 12.5px;
+    margin-top: 3px;
+  }
+
+  .hero-headline {
+    margin-top: 18px;
+    font-size: clamp(44px, 12.4vw, 58px);
+    line-height: 0.92;
+    letter-spacing: 0.005em;
+  }
+
+  .hero-tagline {
+    margin-top: 12px;
+    max-width: 96%;
+    font-size: 13.5px;
+    line-height: 1.5;
+  }
+
+  .hero-tags {
+    margin-top: 14px;
+    gap: 8px;
+  }
+
+  .hero-tag {
+    padding: 5px 11px;
+    font-size: 11.5px;
+    background: rgba(59, 130, 246, 0.11);
+    border: 1px solid rgba(96, 165, 250, 0.16);
+  }
+
+  /* Position Lady Justice visibly on the lower-right behind tags/composer */
+  .justice-statue {
+    right: -12%;
+    bottom: 84px;
+    height: 46%;
+    max-height: 400px;
+    max-width: 88%;
+    opacity: 0.28;
+  }
+
+  .hero-bottom {
+    padding: 0 14px max(14px, env(safe-area-inset-bottom));
+    gap: 12px;
+  }
+
+  .hero-composer-wrap {
+    width: 100%;
+  }
+
+  .glass-pill {
+    height: 54px;
+    padding: 0 6px 0 10px;
+    gap: 6px;
+  }
+
+  .glass-pill-compact {
+    height: 52px;
+  }
+
+  .pill-icon-btn {
+    width: 38px;
+    height: 38px;
+  }
+
+  .pill-actions {
+    gap: 2px;
+  }
+
+  .pill-send-btn,
+  .glass-pill-compact .pill-send-btn {
+    width: 40px;
+    height: 40px;
+  }
+
+  .prompt-chips {
+    margin-top: 10px;
+    gap: 7px;
+  }
+
+  .prompt-chip {
+    font-size: 11.5px;
+    padding: 6px 11px;
+  }
+
+  .hero-micro-footer {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    column-gap: 6px;
+    padding: 0 6px;
+    font-size: 10.5px;
+    line-height: 1.35;
+  }
+
   .staged-files-tray {
     max-height: 132px;
   }
+
   .staged-pill {
     flex: 1 1 100%;
     min-width: 0;
   }
+
+  .staged-action-btn {
+    width: 28px;
+    height: 28px;
+  }
+
   .combined-trunc-notice,
   .active-docs-bar {
     font-size: 11px;
     padding: 6px 10px;
   }
-  .upload-modal-card {
-    padding: 18px;
+}
+
+@media (max-width: 390px) {
+  .topbar-brand span {
+    font-size: 14.5px;
+  }
+
+  .topbar-new-btn,
+  .topbar-signin-btn {
+    height: 32px;
+    padding: 0 10px;
+    font-size: 11px;
+  }
+
+  .hero-headline {
+    font-size: clamp(40px, 11.8vw, 48px);
+  }
+
+  .prompt-chip {
+    font-size: 10.5px;
+    padding: 5px 9px;
   }
 }

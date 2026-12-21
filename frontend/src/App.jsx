@@ -83,6 +83,17 @@ function App() {
   const [listening, setListening] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [activeDocContext, setActiveDocContext] = useState(null)
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 640px)').matches : false
+  )
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 640px)')
+    const onChange = (event) => setIsMobile(event.matches)
+    setIsMobile(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
 
   const token = session?.access_token || null
   const email = session?.user?.email || ''
@@ -929,8 +940,8 @@ function App() {
                   SendIcon={RightArrowIcon}
                   placeholder={
                     stagedFiles.length > 0
-                      ? 'Ask about the attached document(s) (or press Send to review)...'
-                      : 'Ask anything about Indian law...'
+                      ? (isMobile ? 'Ask about attached file(s)...' : 'Ask about the attached document(s) (or press Send to review)...')
+                      : (isMobile ? 'Ask about Indian law...' : 'Ask anything about Indian law...')
                   }
                 />
                 <div className="prompt-chips">
@@ -1014,8 +1025,8 @@ function App() {
                 SendIcon={RightArrowIcon}
                 placeholder={
                   stagedFiles.length > 0
-                    ? 'Ask about the attached document(s) (or press Send to review)...'
-                    : 'Ask a follow-up question...'
+                    ? (isMobile ? 'Ask about attached file(s)...' : 'Ask about the attached document(s) (or press Send to review)...')
+                    : (isMobile ? 'Ask a follow-up...' : 'Ask a follow-up question...')
                 }
                 compact
               />
